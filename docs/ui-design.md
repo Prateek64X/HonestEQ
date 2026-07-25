@@ -205,16 +205,38 @@ Standard `NavigationSplitView(sidebar:)` on the **trailing** edge — respects A
 
 Sidebar collapsible via toolbar button OR standard split-view drag handle.
 
-### Profile management (bottom)
+### Profile management (bottom) — document-editor semantics
 
-- **Active profile picker**: `Menu` showing current profile name with a dropdown chevron. Selecting swaps the active profile in the daemon within one audio block.
+Two file concepts, cleanly separated:
+
+- **Named profiles** live as `.txt` files in `~/Library/Application Support/HonestEQ/Profiles/`. They are the immutable "documents" you saved.
+- **Active buffer** is `~/Library/Application Support/HonestEQ/active_profile.txt` — the live tuning the daemon reads. What you actually hear right now.
+
+Loading a profile copies the named file into the active buffer. Slider edits after that update the active buffer only — the named file stays untouched until you explicitly Save.
+
+**UI elements:**
+
+- **Active profile picker**: `Menu` showing current profile name with a dropdown chevron. Selecting swaps the active buffer contents in the daemon within one audio block (~100 ms via SIGHUP hot-reload).
+- **Unsaved-changes indicator**: shows next to the profile name when the active buffer differs from the loaded source file.
+  - Convention: `● HD 600 — modified` or `HD 600 •` (dot suffix). Same as VS Code / Xcode / Ableton / Photoshop title bars.
+  - Clears the moment Save is clicked.
 - **Active badge**: SF Symbol `star.fill` in `.tint(.yellow)` next to the picker, with label "Active".
 - **Action buttons row** (SF Symbols + labels):
-  - `+ New` → creates blank profile, prompts for name
-  - `⤴ Import` → NSOpenPanel filtered to `.txt` — parses any Peace/AutoEq config, saves as new profile
-  - `⎘ Paste` → sheet with a `TextEditor` — user pastes raw config text, hit Save
-  - `🗑 Delete` → confirmation alert, removes the file
-- **Profile list** below: `List` of saved profiles. Active one has `Image(systemName: "checkmark")` before its name. Click to switch active. Right-click for Rename / Duplicate / Reveal in Finder.
+  - `💾 Save` → writes active buffer back to the loaded named profile. Disabled if no unsaved changes.
+  - `💾… Save As` → prompts for a name → writes active buffer to a new file → new file becomes "loaded".
+  - `+ New` → creates a blank profile, prompts for name.
+  - `⤴ Import` → NSOpenPanel filtered to `.txt` — parses any Peace/AutoEq config, saves as a new named profile (does NOT auto-load into active buffer; user chooses).
+  - `⎘ Paste` → sheet with a `TextEditor`, user pastes config, then chooses "Save as new profile" or "Load into active buffer".
+  - `🗑 Delete` → confirmation alert, removes the named file.
+- **Profile list** below: `List` of saved profiles. Active one has `Image(systemName: "checkmark")` before its name.
+  - Click a different profile with unsaved changes → prompt: **Discard unsaved changes to `<current>`?** [Discard / Cancel / Save first]
+  - Right-click for Rename / Duplicate / Reveal in Finder.
+
+**Why this shape** (mental model users already have):
+
+- **You never lose a saved tuning by accident.** Slide around freely to A/B — the source file is safe.
+- **Reload is reproducible.** Loading `HD 600` always gives the exact same bytes, no drift from prior tweaking.
+- **Nothing new to learn.** Every text editor, DAW, and image editor uses this exact pattern.
 
 ## Interactions
 
@@ -228,15 +250,17 @@ Sidebar collapsible via toolbar button OR standard split-view drag handle.
 | Toggle EQ on/off | Click the "Active" toggle |
 | Adjust pre-amp | Drag the Pre-Amp slider |
 | Reset pre-amp / wet-dry | Double-click the slider |
-| Save current settings as a new profile | `+ New`, name it |
+| Save unsaved edits to current profile | Click 💾 Save (or ⌘S) |
+| Save current buffer as a new profile | Click 💾… Save As (or ⌘⇧S), name it |
+| Create a blank new profile | Click + New, name it |
 | Import Peace config from your PC | `⤴ Import` |
 | Paste an AutoEq config from clipboard | `⎘ Paste`, ⌘V, save |
-| Switch profile | Click profile picker or list row |
+| Switch profile | Click profile picker or list row (prompts if unsaved edits exist) |
 | Bind a profile to a specific headphone | Sidebar → per-device dropdown |
 | Show / hide sidebar | Toolbar button or drag divider |
 | Reveal profile folder | Toolbar overflow menu |
 
-Keyboard shortcuts: ⌘S save profile, ⌘⇧A add band, ⌘⌫ remove band, ⌘0 reset pre-amp, ⌘1 toggle EQ on/off, ⌘\\ toggle sidebar, ⌘⌥I import, ⌘⌥P paste.
+Keyboard shortcuts: ⌘S save, ⌘⇧S save as, ⌘⇧A add band, ⌘⌫ remove band, ⌘0 reset pre-amp, ⌘1 toggle EQ on/off, ⌘\\ toggle sidebar, ⌘⌥I import, ⌘⌥P paste.
 
 ## State management — how the UI syncs with the daemon
 
@@ -244,9 +268,13 @@ Two directions, both file-based in v1:
 
 **UI → daemon**
 
-- Any user change (add band, adjust gain, change profile) is immediately written to `~/Library/Application Support/HonestEQ/active_profile.txt` and any relevant sidecar files (per-device bindings in a `.plist`).
-- Daemon watches `active_profile.txt` via `FSEventStreamCreate` and reloads within ~100 ms of the write completing.
-- **Latency budget** from slider drag → audible change: file write + FSEvents debounce + daemon reload + one audio block ≈ **150–250 ms**. Feels instant to the user; only measurable by A/B recording.
+- Any live edit (add band, adjust gain, preamp, wet%, EQ on/off) is written to `~/Library/Application Support/HonestEQ/active_profile.txt` — the LIVE BUFFER only. **Named profiles in `Profiles/` are never touched by live edits.**
+- After each write, the app sends SIGHUP to the daemon (`pkill -HUP honesteq-daemon`), which atomically hot-swaps the biquad chain in <100 ms.
+- Writes to `active_profile.txt` are debounced ~150 ms — a slider drag firing 60 events/sec collapses into one file write per pause.
+- Save (💾) copies `active_profile.txt` → `Profiles/<loaded name>.txt`. This is the only time a named profile file is written.
+- Save As (💾…) copies `active_profile.txt` → `Profiles/<new name>.txt` and marks the new file as "loaded" so subsequent Saves target it.
+- **Latency budget** from slider drag → audible change: debounce (150 ms) + SIGHUP + daemon reload + one audio block ≈ **250–350 ms**. Feels instant; only measurable by A/B recording.
+- **Unsaved-changes detection**: app compares in-memory buffer state to the last-loaded profile's on-disk bytes. Any mismatch → "modified" indicator.
 
 **Daemon → UI**
 

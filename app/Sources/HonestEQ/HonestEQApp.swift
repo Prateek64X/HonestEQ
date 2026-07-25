@@ -10,12 +10,20 @@ import SwiftUI
 @main
 struct HonestEQApp: App {
     @StateObject private var state = AppState()
+    @StateObject private var daemon = DaemonBridge()
 
     var body: some Scene {
         WindowGroup("HonestEQ") {
             MainWindow()
                 .environmentObject(state)
+                .environmentObject(daemon)
                 .frame(minWidth: 900, minHeight: 600)
+                .task {
+                    // Wire the bridge to AppState exactly once. From now on
+                    // every AppState mutation is auto-synced to the daemon
+                    // via active_profile.txt + SIGHUP (debounced 150 ms).
+                    daemon.bind(to: state)
+                }
         }
         .windowStyle(.titleBar)
         .windowResizability(.contentSize)

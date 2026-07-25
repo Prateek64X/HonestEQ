@@ -18,7 +18,7 @@ struct ProfileSection: View {
                 // currently active without a separate label to the right.
                 Menu {
                     ForEach(state.savedProfiles, id: \.self) { name in
-                        Button(name) { /* wired in next iteration */ }
+                        Button(name) { state.loadProfile(named: name) }
                     }
                     if state.savedProfiles.isEmpty {
                         Text("No saved profiles").disabled(true)
@@ -37,9 +37,19 @@ struct ProfileSection: View {
 
                 // Icon-only action buttons with tooltips on hover. Every SF
                 // Symbol has slightly different intrinsic dimensions, so we
-                // force width AND height on the Image so all four buttons
-                // render the exact same size.
-                // Order: create, delete, paste, import.
+                // force width AND height on the Image so all buttons render
+                // the exact same size.
+                // Order: save, create, delete, paste, import.
+                Button {
+                    state.saveActiveProfile()
+                } label: {
+                    Image(systemName: "arrow.down.doc")
+                        .frame(width: 16, height: 14)
+                }
+                .accessibilityLabel("Save profile")
+                .help("Save current bands + preamp to the loaded profile")
+                .keyboardShortcut("s", modifiers: .command)
+
                 Button { state.createNewProfile() } label: {
                     Image(systemName: "plus")
                         .frame(width: 16, height: 14)
@@ -75,17 +85,23 @@ struct ProfileSection: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     ForEach(state.savedProfiles, id: \.self) { name in
-                        HStack(spacing: 6) {
-                            if name == state.activeProfileName {
-                                Image(systemName: "checkmark")
-                                    .font(.caption)
-                                    .foregroundStyle(.tint)
-                            } else {
-                                Text("  ")
+                        Button {
+                            state.loadProfile(named: name)
+                        } label: {
+                            HStack(spacing: 6) {
+                                if name == state.activeProfileName {
+                                    Image(systemName: "checkmark")
+                                        .font(.caption)
+                                        .foregroundStyle(.tint)
+                                } else {
+                                    Text("  ")
+                                }
+                                Text(name)
+                                    .font(.callout)
                             }
-                            Text(name)
-                                .font(.callout)
                         }
+                        .buttonStyle(.plain)
+                        .contentShape(Rectangle())
                     }
                 }
                 .padding(.leading, 4)

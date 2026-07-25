@@ -1,7 +1,10 @@
 // AppState.swift — single source of truth for the UI.
 // Every SwiftUI view reads from and writes to this object via @EnvironmentObject.
-// Writes will (in a follow-up) push updates to the daemon via file IPC.
+// State mutations are auto-synced to the running C daemon by DaemonBridge
+// (see Services/DaemonBridge.swift) via active_profile.txt + SIGHUP.
 
+import Combine
+import CoreServices   // FSEvents
 import Foundation
 import SwiftUI
 
@@ -35,9 +38,18 @@ final class AppState: ObservableObject {
         return d
     }
 
+    // FSEvents stream — watches ~/Library/Application Support/HonestEQ/Profiles/
+    // so new/deleted profile files appear in the picker without an app relaunch.
+    private var profilesWatcher: FSEventStreamRef?
+
     init() {
         loadActiveProfileFromDisk()
         refreshSavedProfileList()
+        startWatchingProfilesFolder()
+    }
+
+    deinit {
+        stopWatchingProfilesFolder()
     }
 
     // MARK: Profile I/O
@@ -73,11 +85,133 @@ final class AppState: ObservableObject {
             .sorted()
     }
 
+    // MARK: - Load a named profile into the active buffer
+    //
+    // Reads `Profiles/<name>.txt`, parses it, and overwrites the current
+    // AppState (preamp + bands + active name). DaemonBridge auto-observes
+    // these @Published changes and pushes them to active_profile.txt +
+    // SIGHUP → daemon hot-swaps → audio changes within ~250 ms.
+    //
+    // Follows the document-editor pattern described in docs/technical-plan.md
+    // §M5: named profiles are read-only source, active_profile.txt is the
+    // live buffer. Loading = copying source to buffer. Later edits to the
+    // buffer do NOT modify the named source until Save is clicked.
+    func loadProfile(named name: String) {
+        let path = profilesDir.appendingPathComponent("\(name).txt")
+        guard let text = try? String(contentsOf: path, encoding: .utf8) else {
+            print("loadProfile: could not read \(path.path)")
+            return
+        }
+        let profile = Profile.parse(text: text, name: name)
+        // Mutate published fields — DaemonBridge picks these up through
+        // its Combine subscription and syncs to the daemon.
+        self.preampDb = profile.preampDb
+        self.bands = profile.bands.isEmpty ? Self.defaultBands() : profile.bands
+        self.activeProfileName = name
+    }
+
+    // MARK: - Save the current buffer back to the loaded profile
+    //
+    // Writes the current UI state (bands + preamp — NOT wet% or EQ on/off,
+    // which are runtime knobs applied only inside DaemonBridge) to
+    // ~/Library/Application Support/HonestEQ/Profiles/<activeProfileName>.txt
+    // via atomic .tmp+rename. The result is a clean, reproducible saved
+    // profile that will parse back into identical bytes on next load.
+    //
+    // Returns true on success, false if there's nothing to save
+    // (empty/placeholder profile name) or the file write failed.
+    @discardableResult
+    func saveActiveProfile() -> Bool {
+        let name = activeProfileName.trimmingCharacters(in: .whitespaces)
+        guard !name.isEmpty,
+              name != "Active profile",
+              name != "(no profile loaded)" else {
+            print("saveActiveProfile: no valid loaded profile to save into")
+            return false
+        }
+
+        // Serialize the CURRENT UI state — not the file on disk. The file
+        // on disk (active_profile.txt) has wet%/EQ-off bypass applied by
+        // DaemonBridge before writing, which is a runtime effect; the
+        // saved named profile should be the clean shape the user sees.
+        let profile = Profile(name: name, preampDb: preampDb, bands: bands)
+        let text = profile.serialize()
+
+        let destURL = profilesDir.appendingPathComponent("\(name).txt")
+        do {
+            try text.write(to: destURL, atomically: true, encoding: .utf8)
+            // FSEvents will pick up the change and refresh the list, but
+            // do it immediately so the UI feels instant.
+            refreshSavedProfileList()
+            return true
+        } catch {
+            print("saveActiveProfile: write failed - \(error)")
+            return false
+        }
+    }
+
     // MARK: Placeholder actions (wired to real logic in a follow-up)
 
     func createNewProfile() {
         // Follow-up: prompt for name, save empty profile.
         print("createNewProfile()")
+    }
+
+    // MARK: - FSEvents: live-watch the Profiles/ folder
+    //
+    // Fires refreshSavedProfileList() whenever the folder contents change.
+    // No polling, no manual "reload" button needed — dropping a .txt into
+    // the folder makes it appear in the picker within a second.
+    private func startWatchingProfilesFolder() {
+        let path = profilesDir.path as NSString
+        let pathsToWatch = [path] as CFArray
+
+        var context = FSEventStreamContext(
+            version: 0,
+            info: Unmanaged.passUnretained(self).toOpaque(),
+            retain: nil,
+            release: nil,
+            copyDescription: nil
+        )
+
+        let callback: FSEventStreamCallback = { _, clientInfo, _, _, _, _ in
+            guard let clientInfo = clientInfo else { return }
+            let owner = Unmanaged<AppState>.fromOpaque(clientInfo).takeUnretainedValue()
+            // Hop to main so we can mutate @Published safely.
+            DispatchQueue.main.async {
+                owner.refreshSavedProfileList()
+            }
+        }
+
+        let stream = FSEventStreamCreate(
+            kCFAllocatorDefault,
+            callback,
+            &context,
+            pathsToWatch,
+            FSEventStreamEventId(kFSEventStreamEventIdSinceNow),
+            /*latency*/ 0.5,
+            FSEventStreamCreateFlags(kFSEventStreamCreateFlagFileEvents |
+                                     kFSEventStreamCreateFlagNoDefer)
+        )
+        if let stream = stream {
+            FSEventStreamSetDispatchQueue(stream, DispatchQueue.global(qos: .utility))
+            FSEventStreamStart(stream)
+            profilesWatcher = stream
+        }
+    }
+
+    nonisolated private func stopWatchingProfilesFolder() {
+        // Note: FSEventStream cleanup can happen on deinit, which is not
+        // main-actor-isolated on newer Swift. Guarded with MainActor.assumeIsolated
+        // to satisfy the compiler where the stream lives.
+        MainActor.assumeIsolated {
+            if let stream = profilesWatcher {
+                FSEventStreamStop(stream)
+                FSEventStreamInvalidate(stream)
+                FSEventStreamRelease(stream)
+                profilesWatcher = nil
+            }
+        }
     }
 
     // MARK: Defaults

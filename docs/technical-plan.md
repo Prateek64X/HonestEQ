@@ -252,8 +252,49 @@ HonestEQ/
 - Output device picker.
 
 **M5 — Profiles + Peace import (week 3)**
-- Save / Load / Save As / Reveal in Finder.
-- Paste-import sheet — accepts Peace or AutoEq config text.
+
+Uses standard *document-editor semantics* — the same mental model as any word
+processor, code editor, or DAW. Two distinct files:
+
+- **`~/Library/Application Support/HonestEQ/Profiles/<name>.txt`** — the
+  named, saved profiles. Immutable source of truth for each named tuning.
+- **`~/Library/Application Support/HonestEQ/active_profile.txt`** — the
+  *live buffer* the daemon reads. Reflects what's currently playing through
+  your ears, including any unsaved edits.
+
+Live-edit flow:
+1. User selects "HD 600" from the profile menu → app copies `Profiles/HD 600.txt`
+   → `active_profile.txt`, sends SIGHUP → daemon hot-swaps.
+2. User drags a slider → app updates `active_profile.txt` (debounced ~150 ms)
+   → SIGHUP → daemon reloads. **The saved `HD 600.txt` file is NOT modified.**
+3. UI shows an unsaved-changes indicator (dot in title bar, or "★ HD 600 —
+   modified" in the profile menu). Same visual convention as VS Code, Xcode,
+   Ableton, Photoshop.
+4. User clicks **Save** → app copies `active_profile.txt` → `HD 600.txt`.
+   Unsaved indicator clears.
+5. User clicks **Save As…** → prompts for a name → writes a new file in
+   `Profiles/` → new file becomes the "loaded" profile (active buffer keeps
+   whatever's in it; is now considered "clean" against the new saved file).
+6. User loads a different profile with unsaved edits pending → prompt:
+   "Discard unsaved changes to HD 600?" [Discard / Cancel / Save first].
+
+Why this shape:
+- **Live edits never destroy a saved tuning by accident.** Sliding around
+  to A/B before committing feels safe.
+- **Reproducible.** The named file is exactly the same bytes every time
+  you load it, no drift from live-tweaking.
+- **Matches user intuition.** Everyone already understands document editing.
+  No new mental model to learn.
+- **Simple daemon story.** Daemon only ever reads `active_profile.txt`
+  and hot-reloads on SIGHUP. It's completely unaware of named profiles;
+  the app owns that entire abstraction.
+
+Other M5 features:
+- Save / Save As / Load / Rename / Delete / Duplicate on named profiles.
+- **Reveal in Finder** button opens `Profiles/`.
+- **Paste-import sheet** — accepts Peace or AutoEq config text; writes
+  a new named profile OR loads directly into active buffer (user choice).
+- Optional: recent-profile list in the menu (last 5 loaded).
 
 **M6 — Polish, installer, notarization (week 4)**
 - Menu-bar item, launch-at-login, restore output device on quit.
@@ -288,7 +329,7 @@ These are the user-facing behaviors agreed on at planning time:
 - **Per-device profile auto-switching.** Each physical output device (Sony CH-720N, HD 660, MacBook speakers, etc.) can have its own profile bound to it. When `kAudioHardwarePropertyDefaultOutputDevice` changes, HonestEQ looks up the device by its CoreAudio `kAudioDevicePropertyDeviceUID` (stable across reboots and USB ports), loads the bound profile if any, and applies it. If no profile is bound to a device, HonestEQ defaults to **bypass** (zero processing, signal passes through unchanged) — never apply the wrong profile to the wrong cans.
   - Storage: `~/Library/Application Support/HonestEQ/DeviceProfiles.plist` mapping `deviceUID → profileName`.
   - UI: small "Bind current profile to <device name>" button next to the output picker.
-- **Profile management.** Save / Save As / Load from a flat list of `.txt` files in `~/Library/Application Support/HonestEQ/Profiles/`. **Paste Peace EQ config** sheet for one-click import of Windows configs.
+- **Profile management (document-editor semantics).** Named profiles live as `.txt` files in `~/Library/Application Support/HonestEQ/Profiles/`. Loading a profile copies it into `active_profile.txt` (the live buffer the daemon reads). Live slider edits update the buffer, **not** the saved file — an unsaved-changes indicator appears until the user hits Save. Save writes the buffer back to the source. Save As creates a new named file. Same mental model as VS Code, Photoshop, or Ableton — you can't accidentally destroy a saved tuning by A/B'ing. **Paste Peace EQ config** sheet for one-click import of Windows configs.
 - **No `$99` cost path for personal use.** Build, ad-hoc sign (`codesign -s -`), install locally. Works forever. The Apple Developer Program enrollment is only relevant if/when distributing publicly with a clean installer.
 
 ---

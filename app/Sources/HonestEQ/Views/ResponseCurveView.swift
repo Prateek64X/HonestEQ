@@ -2,9 +2,17 @@
 //
 // Draws the cumulative frequency-response curve of the current EQ using the
 // RBJ biquad magnitude formula — the same math libHonestEQDSP applies to
-// audio in real time. Result: the curve on screen matches what you HEAR, not
-// just where the thumbs are placed (accounts for filter overlap between
+// audio in real time. Result: the curve on screen matches what you HEAR,
+// not just where the thumbs are placed (accounts for filter overlap between
 // adjacent bands, preamp offset, and dry/wet intensity scaling).
+//
+// This is a deliberate HonestEQ design choice — the app is named for
+// honesty about what the signal actually looks like coming out of the EQ.
+// Some pro plugins (Pro-Q, EQ Eight) show a "shape only" curve that
+// excludes preamp so the shape doesn't move with the level knob. We chose
+// the opposite: include preamp, so if you have -2.5 dB preamp with a flat
+// band layout, the curve sits at -2.5 dB — because that IS the level
+// coming out. No hidden offset the user has to mentally add.
 //
 // Drawn behind the band sliders with a translucent fill under the curve.
 // Non-interactive (`.allowsHitTesting(false)`) so slider drags always work.
@@ -66,7 +74,9 @@ struct ResponseCurveView: View {
         fillPath.move(to: CGPoint(x: 0, y: zeroY))
 
         // Precompute preamp contribution (scaled by intensity, same as the
-        // daemon does before running the biquad chain).
+        // daemon does before running the biquad chain). Included in the
+        // curve because HonestEQ shows the TRUE signal path — see file
+        // header for the design rationale.
         let effectivePreampDb = preampDb * intensity
 
         for i in 0..<Self.numPoints {

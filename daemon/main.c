@@ -42,6 +42,11 @@
 // Command-line arg 1 (output device name) — kept in a global so device-
 // availability listeners can re-resolve the device object ID if it changes
 // (headphones unplug → replug scenarios).
+//
+// Backed by a file-scope buffer so both main() and the SIGHUP handler can
+// mutate the name in place when the user changes their output device via
+// daemon-state.plist. gOutputDeviceName is a `const char*` alias into it.
+static char g_resolved_device_name[256];
 static const char* gOutputDeviceName = NULL;
 
 // The DSP engine. Instantiated at startup; live-swapped on SIGHUP
@@ -241,6 +246,9 @@ static void      rebuild_pipeline(void);
 // create multiple input AUHALs in quick succession (each one would
 // otherwise trigger a fresh microphone permission dialog).
 static void      schedule_debounced_rebuild(const char* reason);
+// State plist reader — used by SIGHUP handler to notice device changes
+// pushed by the app.
+static bool      daemon_state_load_output_device(char* out, size_t out_size);
 
 static void sync_honesteq_rate_to_output(void) {
     if (gHonestEQ_ID == kAudioObjectUnknown || gOutput_ID == kAudioObjectUnknown) return;
@@ -877,6 +885,62 @@ static void reload_active_profile(void) {
 }
 
 // ---------------------------------------------------------------------------
+// SIGHUP-triggered output-device switch.
+//
+// Re-reads daemon-state.plist and, if the outputDeviceName has changed
+// since startup, resolves the new device and rebuilds the pipeline against
+// it. This is what makes the app's device dropdown work — user selects
+// "MacBook Air Speakers" in the UI → app writes name to state.plist +
+// pkill -HUP → daemon here notices the change and swaps outputs live.
+//
+// Runs on the same libdispatch SIGHUP handler that fires
+// reload_active_profile(), so calls are naturally serialized. If the new
+// device isn't currently present (e.g. user's BT DAC not paired yet), we
+// still update the tracked name — the device-availability listener will
+// pick up the rebuild when the device appears.
+// ---------------------------------------------------------------------------
+static void check_and_apply_device_change(void) {
+    char new_name[256] = {0};
+    if (!daemon_state_load_output_device(new_name, sizeof(new_name))) {
+        // No state file / no device recorded — nothing to do.
+        return;
+    }
+    if (strcmp(new_name, g_resolved_device_name) == 0) {
+        // No change since last time.
+        return;
+    }
+
+    fprintf(stderr, "[reload] output device change requested: '%s' -> '%s'\n",
+            g_resolved_device_name, new_name);
+
+    // Commit the new name to the buffer so all listeners (power, device-
+    // availability, log lines) reference the new device from now on.
+    snprintf(g_resolved_device_name, sizeof(g_resolved_device_name), "%s", new_name);
+
+    // Try to resolve the new device right now. If it's absent (e.g. paired
+    // BT headphones not currently connected) we don't panic — the device
+    // availability listener will fire the rebuild when it appears.
+    CFStringRef target = CFStringCreateWithCString(NULL, new_name, kCFStringEncodingUTF8);
+    AudioObjectID fresh = kAudioObjectUnknown;
+    if (target) {
+        fresh = find_device_by_name(target);
+        CFRelease(target);
+    }
+
+    if (fresh == kAudioObjectUnknown) {
+        fprintf(stderr, "[reload]   new device not currently present; pipeline paused until it appears.\n");
+        atomic_store(&gOutputDeviceMissing, true);
+        if (gOutputUnit) AudioOutputUnitStop(gOutputUnit);
+        if (gInputUnit)  AudioOutputUnitStop(gInputUnit);
+        return;
+    }
+
+    gOutput_ID = fresh;
+    atomic_store(&gOutputDeviceMissing, false);
+    schedule_debounced_rebuild("SIGHUP device change");
+}
+
+// ---------------------------------------------------------------------------
 // Daemon state persistence.
 //
 // Persists the user's chosen output-device name (and later, other daemon-
@@ -1037,14 +1101,14 @@ int main(int argc, char** argv) {
     }
 
     // Resolve target device: CLI arg → persisted state → macOS default.
-    // Note: static buffer so gOutputDeviceName can point at it for the
-    // process lifetime (device-availability + power listeners read it).
-    static char resolved_device_name[256];
+    // The backing buffer (g_resolved_device_name) lives at file scope so
+    // the SIGHUP handler can rewrite it when the user changes their output
+    // device via the app.
     if (cli_device) {
-        snprintf(resolved_device_name, sizeof(resolved_device_name), "%s", cli_device);
-    } else if (daemon_state_load_output_device(resolved_device_name,
-                                               sizeof(resolved_device_name))) {
-        fprintf(stderr, "Using persisted output device: '%s'\n", resolved_device_name);
+        snprintf(g_resolved_device_name, sizeof(g_resolved_device_name), "%s", cli_device);
+    } else if (daemon_state_load_output_device(g_resolved_device_name,
+                                               sizeof(g_resolved_device_name))) {
+        fprintf(stderr, "Using persisted output device: '%s'\n", g_resolved_device_name);
     } else {
         // Neither CLI nor state — show usage and exit so the user picks.
         fprintf(stderr,
@@ -1064,7 +1128,7 @@ int main(int argc, char** argv) {
     }
     // Remember the target device name so device-availability + power
     // callbacks can re-resolve it after disconnect/wake.
-    gOutputDeviceName = resolved_device_name;
+    gOutputDeviceName = g_resolved_device_name;
 
     // Persist the resolved choice (debounced) so a bare `honesteq-daemon`
     // on next start reuses it. If it hasn't changed, this is essentially a
@@ -1361,7 +1425,15 @@ int main(int argc, char** argv) {
     dispatch_source_t sig_src = dispatch_source_create(
         DISPATCH_SOURCE_TYPE_SIGNAL, SIGHUP, 0,
         dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
-    dispatch_source_set_event_handler(sig_src, ^{ reload_active_profile(); });
+    dispatch_source_set_event_handler(sig_src, ^{
+        // Two SIGHUP responsibilities:
+        //   1. Hot-swap the active profile if active_profile.txt changed.
+        //   2. Switch output device if daemon-state.plist changed.
+        // Both handlers are cheap no-ops when nothing changed on their side,
+        // so calling both on every signal is safe and free.
+        reload_active_profile();
+        check_and_apply_device_change();
+    });
     dispatch_resume(sig_src);
     fprintf(stderr, "SIGHUP handler installed — `pkill -HUP honesteq-daemon` hot-reloads the active profile.\n");
 
