@@ -2,6 +2,12 @@
 
 Companion to `equalizer-plan.md`. This document picks the architecture, the tech stack, and the engineering plan to get a Peace-quality system EQ on macOS with no pitch shift at 44.1 / 48 / 192 kHz.
 
+Implementation status (2026-10-04): this plan includes future work, not just shipped
+behavior. Device-profile mappings currently use display names, not UIDs, and the
+app's Devices sidebar is still a placeholder. For the current installation and
+permission/routing behavior, see the [install guide](install.md) and
+[verified investigation and fixes](future-refactor-permissions-asked.md).
+
 ---
 
 ## 1. Why the BlackHole + Reaper attempt failed
@@ -296,10 +302,104 @@ Other M5 features:
   a new named profile OR loads directly into active buffer (user choice).
 - Optional: recent-profile list in the menu (last 5 loaded).
 
-**M6 — Polish, installer, notarization (week 4)**
-- Menu-bar item, launch-at-login, restore output device on quit.
-- pkg build, sign, notarize, staple.
-- README + LICENSE (BSD or MIT — eqMac's restrictive license is part of why we're not forking).
+**M6 — Per-device auto-switching + dynamic HonestEQ name (week 4)**
+
+The core "makes it feel like Peace EQ" feature. On any physical device change
+(headphone plug/unplug, BT connect, USB DAC connect), HonestEQ automatically
+picks the right routing target and applies that device's EQ profile — without
+the user ever touching the Sound settings panel again.
+
+**Mental model (single source of truth):**
+- `HonestEQ` is *always* the macOS system output (user selects it once, macOS
+  remembers).
+- Behind the scenes, the daemon tracks a **routing target** — the physical
+  device HonestEQ pipes audio to.
+- The routing target auto-follows macOS's own default-output priority:
+  when the user plugs headphones in, macOS elevates them to default — daemon
+  sees this and adopts them as the routing target.
+- HonestEQ's shown name updates to `HonestEQ (External Headphones)` etc. so
+  users always know where audio is going right now.
+
+**Per-device profile mapping:**
+
+```
+~/Library/Application Support/HonestEQ/DeviceProfiles.plist
+{
+    "External Headphones":  { profile: "sony_ch720n_neutral_sennheiser", enabled: true  },
+    "MacBook Air Speakers": { profile: null,                              enabled: false },
+    "AirPods Pro":          { profile: "airpods_v_shape",                 enabled: true  }
+}
+```
+
+Keyed by device *name* (matches what CoreAudio reports via `kAudioObjectPropertyName`).
+`enabled: false` OR `profile: null` → flat/bypass for that device.
+Unknown device (not in the map) → flat + one-shot user notification: "New
+device — configure EQ?"
+
+**Full event → behavior table:**
+
+| Event | Daemon action | User sees |
+|---|---|---|
+| Boot / login | launchd starts daemon → reads current default output → picks routing target → loads that device's profile (or flat) | EQ resumes exactly as before |
+| Plug wired headphones | macOS default auto-switches; daemon device listener fires → new routing target → load its profile | Auto-EQ, no clicks |
+| Unplug headphones | macOS default reverts (usually to speakers); daemon adopts new target → load speakers profile (or flat) | Speakers get their tuning |
+| BT device connect | Same as wired plug | Same |
+| Sleep / wake | Pipeline pauses on sleep, rebuilds on wake with same target and profile | Silent transition |
+| User manually picks a different output | HonestEQ becomes idle (macOS default is now a physical device, bypassing us) — daemon still runs, but no signal flows | User has knowingly bypassed HonestEQ; their choice respected |
+| Unknown device connects | flat/bypass + one-shot notification asking user to bind a profile | Doesn't apply the wrong EQ to unfamiliar cans |
+
+**Implementation steps:**
+
+1. **Daemon: default-output listener + routing-target tracking.**
+   - Listen for `kAudioHardwarePropertyDefaultOutputDevice` changes on `kAudioObjectSystemObject`.
+   - Track a global `g_routing_target_name` (the physical device we're piping
+     to) separately from `gOutputDeviceName` (the CLI/state override).
+   - Priority order for choosing target on any change:
+     1. If macOS default is a physical device (not HonestEQ) → use it directly.
+     2. If macOS default is HonestEQ → use the last-known physical default
+        (persisted in `daemon-state.plist`).
+     3. Fall back to first available physical output device.
+
+2. **Daemon: device-profile lookup + load.**
+   - New `DeviceProfilesStore` module — reads `DeviceProfiles.plist`.
+   - Function: `char* profile_for_device_name(const char* name, bool* enabled)` returns filename (or NULL for flat).
+   - When routing target changes: load matching profile from `Profiles/<name>.txt`, write to `active_profile.txt`, atomic-swap the EqBridge.
+   - If `enabled == false` or profile is null: write a flat profile (all bands 0 dB, preamp 0).
+
+3. **Driver: dynamic device name.**
+   - Daemon writes current routing target name to `/Library/Application Support/HonestEQ/routing.plist` on every target change.
+   - Driver polls (or watches via a small FSEvents-in-plugin shim) on a low-frequency timer (every ~1 s).
+   - Driver updates its own `kAudioObjectPropertyName` → `"HonestEQ (Target Name)"` (or just `"HonestEQ"` when no target).
+   - Fires `PropertiesChanged(kAudioObjectPropertyName)` so Sound settings refreshes the label immediately.
+
+4. **App: per-device configuration UI (sidebar).**
+   - Sidebar's `DevicesSidebar.swift` lists every device HonestEQ has ever seen
+     (persisted list from `DeviceProfiles.plist` plus any currently-present
+     device from CoreAudio enumeration).
+   - Per row: device name, EQ on/off toggle, profile picker dropdown.
+   - Any change → writes `DeviceProfiles.plist` → `pkill -HUP honesteq-daemon`.
+   - Currently-active device gets a small filled-dot indicator ("routing here now").
+
+5. **App: unknown-device notification.**
+   - Daemon writes an event line to `daemon-events.log` when a device with no
+     profile connects for the first time.
+   - App watches this file → shows one-shot NSAlert or Notification Center
+     banner: "New audio device connected: <name>. Configure EQ?" [Configure / Not now].
+
+6. **Manual override handling.**
+   - User's explicit choice always wins for the session. If they pick a real
+     device as system default, HonestEQ backs off (idle state) — never auto-
+     switches macOS's default output.
+   - When they select HonestEQ again, we resume with the previously-tracked target.
+
+**Also in M6:**
+- Menu-bar item (Telegram-style dock+menubar hybrid — closing window keeps
+  daemon running).
+- launch-at-login for the app (`SMAppService.mainApp.register()`).
+- pkg build, sign, notarize, staple (for eventual public distribution;
+  personal use doesn't need this).
+- README + LICENSE (BSD or MIT — eqMac's restrictive license is part of why
+  we're not forking).
 
 **M7 — Listening tests**
 - Blind A/B against Peace EQ on Windows on the same headphones at 48 kHz with identical band settings. Must be indistinguishable. This is the spec.
@@ -327,10 +427,34 @@ These are the user-facing behaviors agreed on at planning time:
   - Implementation: `Info.plist` keeps `LSUIElement = false` (so the dock icon is visible). `NSWindowDelegate.windowShouldClose` returns `false` and instead calls `NSApp.hide(nil)`. An `NSStatusItem` in the menubar always exists; clicking it calls `NSApp.unhide(nil)`.
 - **Launch at login.** Use `SMAppService.mainApp.register()` (Sonoma+). User can toggle in settings.
 - **Per-device profile auto-switching.** Each physical output device (Sony CH-720N, HD 660, MacBook speakers, etc.) can have its own profile bound to it. When `kAudioHardwarePropertyDefaultOutputDevice` changes, HonestEQ looks up the device by its CoreAudio `kAudioDevicePropertyDeviceUID` (stable across reboots and USB ports), loads the bound profile if any, and applies it. If no profile is bound to a device, HonestEQ defaults to **bypass** (zero processing, signal passes through unchanged) — never apply the wrong profile to the wrong cans.
-  - Storage: `~/Library/Application Support/HonestEQ/DeviceProfiles.plist` mapping `deviceUID → profileName`.
-  - UI: small "Bind current profile to <device name>" button next to the output picker.
+  - Storage: `~/Library/Application Support/HonestEQ/DeviceProfiles.plist` mapping `deviceUID → { profileName, enabled }`.
+  - UI: small "Bind current profile to <device name>" button next to the output picker; sidebar list shows each remembered device with a toggle and profile dropdown.
+  - **Full lifecycle behavior:**
+    | Event | Daemon action | User perception |
+    |---|---|---|
+    | Reboot / login | launchd auto-starts daemon → reads current output → applies bound profile (or flat) | EQ resumes exactly as it was |
+    | Sleep / wake | Pipeline pauses on sleep, rebuilds on wake with same profile | Silent transition, no state loss |
+    | Plug wired headphones | Device listener fires → look up by UID → apply that profile (or flat if disabled/unmapped) | Auto-EQ, no manual switching |
+    | Unplug | Same — default output changes to speakers → look up speakers profile → apply (or flat) | Speakers get their own tuning |
+    | AirPods connect (BT) | Same — look up "AirPods Pro" UID → apply its profile | Per-device profiles work uniformly for BT and wired |
+    | Unknown device | No entry in DeviceProfiles → flat + one-shot notification: "New device — configure EQ?" | Safe default, user opts in |
+  - **HonestEQ virtual device stays selectable in Sound settings at all times** — that's the driver, always present once installed. Behavior adapts inside the daemon based on the currently active real device.
+  - **Dynamic device name — tells the user what HonestEQ is routing to.** Instead of just "HonestEQ" in the output list, the driver updates its `kAudioObjectPropertyName` at runtime to show the routing target:
+    - `HonestEQ → Sony CH-720N` — when the daemon is routing to headphones
+    - `HonestEQ → MacBook Speakers` — when routing to speakers
+    - `HonestEQ (idle)` — when the target device is unavailable or EQ is bypassed
+    - Fires `PropertiesChanged(kAudioObjectPropertyName)` when the target changes so Sound settings updates immediately.
+    - Removes the ambiguity users hit with any virtual audio device: "Is HonestEQ going to my headphones or my speakers?"
+  - **Auto-switch macOS default output is deliberately NOT a v1 feature.** Programmatic default-output changes fight user intent, cause startup flicker, and create hard-to-debug states. Users click "HonestEQ → <target>" once in Sound settings; macOS remembers per session. Manual choice is always respected.
+  - **Why we can't do Peace EQ's transparent injection.** On Windows, Peace EQ inserts into the audio pipeline as an APO (Audio Processing Object) — user never sees Peace as a device. macOS has no equivalent extension point; the only supported architecture is `AudioServerPlugIn` which creates a virtual device that must be selected explicitly. Every macOS EQ tool (eqMac, BlackHole, Loopback, HonestEQ) works this way — it's Apple's architecture, not a design choice.
 - **Profile management (document-editor semantics).** Named profiles live as `.txt` files in `~/Library/Application Support/HonestEQ/Profiles/`. Loading a profile copies it into `active_profile.txt` (the live buffer the daemon reads). Live slider edits update the buffer, **not** the saved file — an unsaved-changes indicator appears until the user hits Save. Save writes the buffer back to the source. Save As creates a new named file. Same mental model as VS Code, Photoshop, or Ableton — you can't accidentally destroy a saved tuning by A/B'ing. **Paste Peace EQ config** sheet for one-click import of Windows configs.
 - **No `$99` cost path for personal use.** Build, ad-hoc sign (`codesign -s -`), install locally. Works forever. The Apple Developer Program enrollment is only relevant if/when distributing publicly with a clean installer.
+- **Microphone permission behavior — current implementation.**
+  - The installed `HonestEQAudio.app` helper owns consent. It requests access before opening the virtual input and waits for the user's decision. The installer does not launch a separate warm-up process.
+  - The confirmed repeated dialogs came from `honesteq-daemon`. TCC rejected its saved code requirement; browser tabs were not the explanation for this incident.
+  - The helper reuses valid consent during restarts and route changes. A changed ad-hoc build may need a fresh grant; consent across supported updates requires a consistent certificate-backed signing identity.
+  - Denied or restricted permission stops the helper without a failure-restart loop. Routing events are separate from permission requests and use a 300 ms quiet-interval debounce.
+  - Evidence, tests, and remaining limitations are recorded in the [permission investigation](future-refactor-permissions-asked.md). Earlier hypotheses remain in [archived research notes](archive/research-macos-driver-permissions.md).
 
 ---
 

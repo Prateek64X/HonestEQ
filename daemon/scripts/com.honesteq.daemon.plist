@@ -15,7 +15,12 @@
     -->
     <key>ProgramArguments</key>
     <array>
-        <string>/Users/prateekpanwar/PP Work/HonestEQ/daemon/build/honesteq-daemon</string>
+        <!-- install-launchd.sh replaces this with the installed helper path. -->
+        <string>__HONESTEQ_AUDIO_EXECUTABLE__</string>
+    </array>
+    <key>AssociatedBundleIdentifiers</key>
+    <array>
+        <string>com.honesteq.audio</string>
     </array>
 
     <!-- Start when launchd loads this plist (typically at login). -->
@@ -50,7 +55,7 @@
     <key>EnvironmentVariables</key>
     <dict>
         <key>HOME</key>
-        <string>/Users/prateekpanwar</string>
+        <string>__HONESTEQ_HOME__</string>
     </dict>
 
     <!--

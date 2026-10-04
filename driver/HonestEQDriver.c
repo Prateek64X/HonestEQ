@@ -107,6 +107,14 @@ typedef struct {
 
     Float32                             output_master_volume;   // 0.0..1.0
     bool                                output_master_mute;
+
+    // Current routing target name — what the daemon is piping audio to
+    // right now (e.g. "External Headphones"). Updated by a low-frequency
+    // poller that reads /Library/Application Support/HonestEQ/routing.plist,
+    // written by the daemon. When non-empty, the device's shown name in
+    // Sound settings becomes "HonestEQ (External Headphones)" so users
+    // always know where audio is actually going.
+    char                                routing_target_name[256];
 } HonestEQ_Driver;
 
 // Min / max buffer frame sizes we advertise + accept.
@@ -331,7 +339,36 @@ static OSStatus device_GetPropertyData(const AudioObjectPropertyAddress* a,
         case kAudioObjectPropertyBaseClass:    EMIT(kAudioObjectClassID, AudioClassID);
         case kAudioObjectPropertyClass:        EMIT(kAudioDeviceClassID,  AudioClassID);
         case kAudioObjectPropertyOwner:        EMIT(kObjectID_PlugIn,     AudioObjectID);
-        case kAudioObjectPropertyName:         EMIT(CFSTR("HonestEQ"),    CFStringRef);
+        case kAudioObjectPropertyName: {
+            // Dynamic name — shows the routing target when set:
+            //   "HonestEQ (External Headphones)" if daemon is piping there
+            //   "HonestEQ"                        if no target is set
+            // See the routing_target_name comment in the gDriver struct.
+            char composed[512];
+            pthread_mutex_lock(&gDriver.state_mutex);
+            if (gDriver.routing_target_name[0] != '\0') {
+                snprintf(composed, sizeof(composed), "HonestEQ (%s)",
+                         gDriver.routing_target_name);
+            } else {
+                snprintf(composed, sizeof(composed), "HonestEQ");
+            }
+            pthread_mutex_unlock(&gDriver.state_mutex);
+
+            CFStringRef name = CFStringCreateWithCString(
+                NULL, composed, kCFStringEncodingUTF8);
+            if (!name) return kAudioHardwareIllegalOperationError;
+            if (out_data) {
+                if (in_data_size < sizeof(CFStringRef)) {
+                    CFRelease(name);
+                    return kAudioHardwareBadPropertySizeError;
+                }
+                *(CFStringRef*)out_data = name;   // caller owns / releases
+            } else {
+                CFRelease(name);
+            }
+            if (out_used) *out_used = sizeof(CFStringRef);
+            return kAudioHardwareNoError;
+        }
         case kAudioObjectPropertyManufacturer: EMIT(CFSTR("HonestEQ"),    CFStringRef);
         case kAudioDevicePropertyDeviceUID:    EMIT(CFSTR("HonestEQDevice_UID"), CFStringRef);
         case kAudioDevicePropertyModelUID:     EMIT(CFSTR("HonestEQModel_UID"),  CFStringRef);
@@ -952,6 +989,95 @@ static void driver_state_mark_dirty(void) {
 }
 
 // ---------------------------------------------------------------------------
+// Routing target polling (M6 step 9 — driver side).
+//
+// The daemon writes /Library/Application Support/HonestEQ/routing.plist
+// whenever the physical device it's piping to changes (headphone
+// plug/unplug, user selects a different Sound-settings output, etc.).
+//
+// This driver poll reads that file on a low-frequency loop, updates
+// gDriver.routing_target_name if changed, and fires PropertiesChanged
+// on kAudioObjectPropertyName so the Sound settings label refreshes
+// from "HonestEQ" to "HonestEQ (External Headphones)" and back.
+//
+// Polling instead of FSEvents: HAL plugins run inside coreaudiod and
+// setting up FSEvents on an internal runloop is fragile across macOS
+// versions. 1-second polling of a tiny plist is essentially free
+// (~microseconds per check).
+// ---------------------------------------------------------------------------
+
+#define kRoutingPlistPath "/Library/Application Support/HonestEQ/routing.plist"
+
+// Read the "targetName" key from routing.plist into `out`. Returns true if
+// the key was present. On absence / parse error, sets out[0] = '\0' and
+// returns false — caller treats as "no routing target" (plain "HonestEQ").
+static bool routing_read_target(char* out, size_t out_size) {
+    if (!out || out_size == 0) return false;
+    out[0] = '\0';
+
+    CFURLRef url = CFURLCreateFromFileSystemRepresentation(
+        NULL, (const UInt8*)kRoutingPlistPath, strlen(kRoutingPlistPath), false);
+    if (!url) return false;
+
+    CFReadStreamRef stream = CFReadStreamCreateWithFile(NULL, url);
+    CFRelease(url);
+    if (!stream || !CFReadStreamOpen(stream)) {
+        if (stream) CFRelease(stream);
+        return false;
+    }
+
+    CFPropertyListRef plist = CFPropertyListCreateWithStream(
+        NULL, stream, 0, kCFPropertyListImmutable, NULL, NULL);
+    CFReadStreamClose(stream);
+    CFRelease(stream);
+    if (!plist) return false;
+    if (CFGetTypeID(plist) != CFDictionaryGetTypeID()) {
+        CFRelease(plist);
+        return false;
+    }
+
+    CFDictionaryRef dict = (CFDictionaryRef)plist;
+    CFStringRef target = (CFStringRef)CFDictionaryGetValue(dict, CFSTR("targetName"));
+    bool ok = false;
+    if (target && CFGetTypeID(target) == CFStringGetTypeID()) {
+        ok = CFStringGetCString(target, out, (CFIndex)out_size, kCFStringEncodingUTF8);
+    }
+    CFRelease(plist);
+    return ok;
+}
+
+// Poll routing.plist once, update state, notify macOS on change.
+static void routing_check_once(void) {
+    char latest[256] = {0};
+    routing_read_target(latest, sizeof(latest));
+
+    bool changed = false;
+    pthread_mutex_lock(&gDriver.state_mutex);
+    if (strcmp(latest, gDriver.routing_target_name) != 0) {
+        snprintf(gDriver.routing_target_name,
+                 sizeof(gDriver.routing_target_name), "%s", latest);
+        changed = true;
+    }
+    pthread_mutex_unlock(&gDriver.state_mutex);
+
+    if (changed) {
+        // Tell macOS the device name has changed — Sound settings refreshes
+        // the label from "HonestEQ" to "HonestEQ (X)" (or vice versa).
+        notify_property_changed(kObjectID_Device, kAudioObjectPropertyName);
+    }
+}
+
+// Self-rescheduling polling loop. Fires every 1 s on a utility-QoS queue —
+// never touches the audio thread.
+static void routing_start_polling(void) {
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 1 * NSEC_PER_SEC),
+                   dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        routing_check_once();
+        routing_start_polling();
+    });
+}
+
+// ---------------------------------------------------------------------------
 // Lifecycle methods.
 // ---------------------------------------------------------------------------
 
@@ -969,9 +1095,16 @@ static OSStatus HonestEQ_Initialize(AudioServerPlugInDriverRef self,
     gDriver.output_master_volume = 0.5f;
     gDriver.output_master_mute = false;
     gDriver.io_running_count = 0;
+    gDriver.routing_target_name[0] = '\0';
     // Restore volume/mute from disk if a state file exists. Silent if not —
     // the values above are our defaults for first-boot.
     driver_state_load();
+    // Read initial routing target (if any) synchronously so the device
+    // name is right from the very first property query.
+    routing_check_once();
+    // Start the polling loop that keeps the shown device name in sync with
+    // the daemon's current routing target.
+    routing_start_polling();
     return kAudioHardwareNoError;
 }
 

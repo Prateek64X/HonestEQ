@@ -1,0 +1,56 @@
+# FLAT — no EQ (functionally identical to bypass / wet = 0%).
+#
+# Every band at 0 dB gain. Preamp calibrated to loudness-match the HD 600 /
+# neutral Sennheiser profiles for honest A/B toggling. Without matching, the
+# ear picks the louder signal regardless of tonal quality.
+#
+# Loudness-match math:
+#   The 31-band HD 600 profile applied to pink-noise-like music program
+#   material loses roughly 1.5–2 dB RMS from its net cut pattern (weighted
+#   average of ~-2 dB across bands, factoring in Q=4.32 skirt overlap).
+#   Matching means the flat profile must also attenuate ~2 dB.
+#
+#   HD 600 at Preamp  0 dB ≈  X - 2 dB     → flat at Preamp -2.5 matches
+#   HD 600 at Preamp -2.5   ≈  X - 4.5 dB  → flat at Preamp -5   matches
+#   Sennheiser final at -2.5 → same as HD 600 at -2.5           → flat -5
+#
+# Default set to -2.5 dB (matches HD 600 profile at its source default of
+# 0 dB preamp). If you're preamp-attenuating the EQ profile too, sed-patch
+# this file to a deeper preamp value (e.g. -5) before A/B.
+#
+# 31 bands, Q = 4.32 (matches all other profiles for A/B comparability).
+# Preamp -2.5 dB.
+
+Preamp: -2.5 dB
+
+Filter 1:  ON PK Fc 20    Hz Gain 0.0 dB Q 4.32
+Filter 2:  ON PK Fc 25    Hz Gain 0.0 dB Q 4.32
+Filter 3:  ON PK Fc 32    Hz Gain 0.0 dB Q 4.32
+Filter 4:  ON PK Fc 40    Hz Gain 0.0 dB Q 4.32
+Filter 5:  ON PK Fc 50    Hz Gain 0.0 dB Q 4.32
+Filter 6:  ON PK Fc 63    Hz Gain 0.0 dB Q 4.32
+Filter 7:  ON PK Fc 80    Hz Gain 0.0 dB Q 4.32
+Filter 8:  ON PK Fc 101   Hz Gain 0.0 dB Q 4.32
+Filter 9:  ON PK Fc 127   Hz Gain 0.0 dB Q 4.32
+Filter 10: ON PK Fc 160   Hz Gain 0.0 dB Q 4.32
+Filter 11: ON PK Fc 202   Hz Gain 0.0 dB Q 4.32
+Filter 12: ON PK Fc 254   Hz Gain 0.0 dB Q 4.32
+Filter 13: ON PK Fc 320   Hz Gain 0.0 dB Q 4.32
+Filter 14: ON PK Fc 403   Hz Gain 0.0 dB Q 4.32
+Filter 15: ON PK Fc 508   Hz Gain 0.0 dB Q 4.32
+Filter 16: ON PK Fc 640   Hz Gain 0.0 dB Q 4.32
+Filter 17: ON PK Fc 806   Hz Gain 0.0 dB Q 4.32
+Filter 18: ON PK Fc 1016  Hz Gain 0.0 dB Q 4.32
+Filter 19: ON PK Fc 1280  Hz Gain 0.0 dB Q 4.32
+Filter 20: ON PK Fc 1613  Hz Gain 0.0 dB Q 4.32
+Filter 21: ON PK Fc 2032  Hz Gain 0.0 dB Q 4.32
+Filter 22: ON PK Fc 2560  Hz Gain 0.0 dB Q 4.32
+Filter 23: ON PK Fc 3225  Hz Gain 0.0 dB Q 4.32
+Filter 24: ON PK Fc 4064  Hz Gain 0.0 dB Q 4.32
+Filter 25: ON PK Fc 5120  Hz Gain 0.0 dB Q 4.32
+Filter 26: ON PK Fc 6451  Hz Gain 0.0 dB Q 4.32
+Filter 27: ON PK Fc 8127  Hz Gain 0.0 dB Q 4.32
+Filter 28: ON PK Fc 10240 Hz Gain 0.0 dB Q 4.32
+Filter 29: ON PK Fc 12902 Hz Gain 0.0 dB Q 4.32
+Filter 30: ON PK Fc 16255 Hz Gain 0.0 dB Q 4.32
+Filter 31: ON PK Fc 20480 Hz Gain 0.0 dB Q 4.32

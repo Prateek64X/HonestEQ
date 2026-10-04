@@ -58,8 +58,8 @@ cp profiles/sony_ch720n_neutral_sennheiser.txt \
 # 3. Build the daemon
 (cd daemon && make)
 
-# 4. Run the daemon — keep this terminal open (Ctrl-C to stop)
-./daemon/build/honesteq-daemon "External Headphones"
+# 4. Install and start the signed audio helper (click Allow for HonestEQ Audio)
+./daemon/scripts/install-launchd.sh
 ```
 
 Then in **System Settings → Sound → Output**, select **"HonestEQ"**. Any app's audio now flows through your EQ.
@@ -98,10 +98,15 @@ make                # produces build/HonestEQ.driver
 
 ```bash
 cd daemon
-make                # produces build/honesteq-daemon
+make                # produces signed build/HonestEQAudio.app
+make test           # permission tests; no real microphone request
+./scripts/install-launchd.sh
 ```
 
-Rebuild it any time the DSP or daemon code changes. No sudo, no install step — you just run the resulting binary.
+Rebuild it any time the DSP or daemon code changes, then rerun the installer.
+No sudo is needed for the helper. The installed executable is separate from build
+artifacts. Ad-hoc signing is the default; keeping consent across changed builds
+requires a stable certificate identity. See [daemon signing and permissions](daemon/README.md).
 
 ### DSP tests + offline render tool
 
@@ -125,10 +130,14 @@ Great for validating your profile against a reference — process the same WAV o
 While the daemon is running, HonestEQ acts as your system output.
 
 ```bash
-./daemon/build/honesteq-daemon "External Headphones"
+launchctl kickstart -k "gui/$(id -u)/com.honesteq.daemon"
+tail -50 /tmp/honesteq-daemon.log
 ```
 
-The argument is the **name** of the real output device where you actually want to hear audio (e.g. `"External Headphones"`, `"MacBook Air Speakers"`, `"Sony CH-720N"`, etc). If you give a wrong name, the daemon prints all available devices and exits — copy one and re-run.
+Choose the real output device in macOS Sound Settings, then select HonestEQ.
+The helper adopts the physical target and restores it on startup. The app's
+Devices sidebar is still a placeholder. Do not run a second copy of `build/honesteq-daemon` while
+the LaunchAgent is loaded; a terminal launch can have different privacy attribution.
 
 Startup log tells you what's happening:
 
@@ -176,8 +185,7 @@ mkdir -p ~/Library/Application\ Support/HonestEQ
 cp your_profile.txt ~/Library/Application\ Support/HonestEQ/active_profile.txt
 
 # Restart daemon to load
-# (Ctrl-C in the daemon terminal, then re-run)
-./daemon/build/honesteq-daemon "External Headphones"
+launchctl kickstart -k "gui/$(id -u)/com.honesteq.daemon"
 ```
 
 ### Profile format

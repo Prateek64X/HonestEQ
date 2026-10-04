@@ -38,6 +38,8 @@
 #include <IOKit/IOMessage.h>
 
 #include "EqBridge.hpp"
+#include "MicrophonePermission.h"
+#include "OutputFallback.h"
 
 // Command-line arg 1 (output device name) — kept in a global so device-
 // availability listeners can re-resolve the device object ID if it changes
@@ -48,6 +50,9 @@
 // daemon-state.plist. gOutputDeviceName is a `const char*` alias into it.
 static char g_resolved_device_name[256];
 static const char* gOutputDeviceName = NULL;
+// Remember only a device we automatically left because it disappeared.
+// A different explicit output selection cancels this reconnect preference.
+static char g_reconnect_device_name[256];
 
 // The DSP engine. Instantiated at startup; live-swapped on SIGHUP
 // (hot-reload of the active profile) and rebuilt on sample-rate changes.
@@ -93,7 +98,7 @@ static double gSampleRate = 48000.0;
         if (_s != noErr) {                                           \
             fprintf(stderr, "ERROR: %s (status = %d '%.4s')\n",      \
                     msg, (int)_s, (const char*)&_s);                 \
-            exit(1);                                                 \
+            exit(honesteq_microphone_authorized() ? 1 : 0);           \
         }                                                            \
     } while (0)
 
@@ -242,13 +247,26 @@ static AudioUnit setup_auhal(AudioObjectID device_id, int dir);
 static void      configure_input_callback(AudioUnit unit);
 static void      configure_output_callback(AudioUnit unit);
 static void      rebuild_pipeline(void);
-// Debounced wrapper — coalesces bursty listener fires so we don't
-// create multiple input AUHALs in quick succession (each one would
-// otherwise trigger a fresh microphone permission dialog).
+// Coalesce route notifications after a quiet interval. Permission is
+// authorized at startup, independently of output-device events.
 static void      schedule_debounced_rebuild(const char* reason);
 // State plist reader — used by SIGHUP handler to notice device changes
 // pushed by the app.
 static bool      daemon_state_load_output_device(char* out, size_t out_size);
+// State plist writer — schedules a debounced save of daemon-state.plist
+// so the user's most-recent routing target persists across restarts.
+static void      daemon_state_mark_dirty(void);
+// Profile hot-swap — used by device auto-switching when the routing target
+// changes and a different per-device profile applies.
+static void      reload_active_profile(void);
+// Per-device profile auto-switching — reads DeviceProfiles.plist and
+// applies the profile mapped to the current output device (or a flat
+// bypass profile if the device is unmapped/disabled).
+static void      apply_profile_for_device(const char* device_name);
+// Writes routing.plist so the HAL driver can update its own device name
+// to reflect the current routing target ("HonestEQ (External Headphones)").
+static void      write_routing_plist(const char* target_name);
+static void      update_rate_listener(AudioObjectID device);
 
 static void sync_honesteq_rate_to_output(void) {
     if (gHonestEQ_ID == kAudioObjectUnknown || gOutput_ID == kAudioObjectUnknown) return;
@@ -289,8 +307,27 @@ static OSStatus rate_change_listener(AudioObjectID id, UInt32 n,
                                      const AudioObjectPropertyAddress addrs[],
                                      void* user) {
     (void)id; (void)n; (void)addrs; (void)user;
-    sync_honesteq_rate_to_output();
+    dispatch_async(dispatch_get_main_queue(), ^{ sync_honesteq_rate_to_output(); });
     return noErr;
+}
+
+static AudioObjectID gRateListenerDevice = kAudioObjectUnknown;
+
+static void update_rate_listener(AudioObjectID device) {
+    if (device == gRateListenerDevice) return;
+    AudioObjectPropertyAddress address = {
+        kAudioDevicePropertyNominalSampleRate,
+        kAudioObjectPropertyScopeGlobal,
+        kAudioObjectPropertyElementMain,
+    };
+    if (gRateListenerDevice != kAudioObjectUnknown) {
+        AudioObjectRemovePropertyListener(gRateListenerDevice, &address, rate_change_listener, NULL);
+        gRateListenerDevice = kAudioObjectUnknown;
+    }
+    if (AudioObjectAddPropertyListener(device, &address, rate_change_listener, NULL) == noErr)
+        gRateListenerDevice = device;
+    else
+        fprintf(stderr, "WARNING: could not register rate-change listener on device %u.\n", device);
 }
 
 // ---------------------------------------------------------------------------
@@ -310,6 +347,68 @@ static AudioObjectID find_device_by_uid(CFStringRef uid) {
     if (s != noErr) return kAudioObjectUnknown;
     return id;
 }
+
+// Read a device's human-readable name via kAudioObjectPropertyName.
+// Copies into `out` (null-terminated). Returns true on success.
+static bool device_id_to_name(AudioObjectID id, char* out, size_t out_size) {
+    if (id == kAudioObjectUnknown || !out || out_size == 0) return false;
+    AudioObjectPropertyAddress addr = {
+        kAudioObjectPropertyName,
+        kAudioObjectPropertyScopeGlobal,
+        kAudioObjectPropertyElementMain,
+    };
+    CFStringRef name = NULL;
+    UInt32 sz = sizeof(name);
+    OSStatus s = AudioObjectGetPropertyData(id, &addr, 0, NULL, &sz, &name);
+    if (s != noErr || name == NULL) return false;
+    bool ok = CFStringGetCString(name, out, (CFIndex)out_size, kCFStringEncodingUTF8);
+    CFRelease(name);
+    return ok;
+}
+
+// Query macOS's current default output device.
+static AudioObjectID get_default_output_device(void) {
+    AudioObjectPropertyAddress addr = {
+        kAudioHardwarePropertyDefaultOutputDevice,
+        kAudioObjectPropertyScopeGlobal,
+        kAudioObjectPropertyElementMain,
+    };
+    AudioObjectID id = kAudioObjectUnknown;
+    UInt32 sz = sizeof(id);
+    AudioObjectGetPropertyData(kAudioObjectSystemObject, &addr, 0, NULL, &sz, &id);
+    return id;
+}
+
+// True if the given AudioObjectID is our own HonestEQ virtual device.
+// Used to distinguish "user just picked HonestEQ" (keep current routing
+// target) from "user picked a physical device" (adopt it as new target).
+//
+// Fast path uses the cached ID. Slow path re-resolves by UID — necessary
+// because coreaudiod restarts (driver reinstall, sleep/wake edge cases)
+// give HonestEQ a new AudioObjectID, invalidating any stale cache. UID
+// is stable across restarts and reboots.
+static bool is_honesteq_device(AudioObjectID id) {
+    if (id == kAudioObjectUnknown) return false;
+    if (id == gHonestEQ_ID)        return true;
+
+    AudioObjectPropertyAddress addr = {
+        kAudioDevicePropertyDeviceUID,
+        kAudioObjectPropertyScopeGlobal,
+        kAudioObjectPropertyElementMain,
+    };
+    CFStringRef uid = NULL;
+    UInt32 sz = sizeof(uid);
+    if (AudioObjectGetPropertyData(id, &addr, 0, NULL, &sz, &uid) != noErr) return false;
+    if (!uid) return false;
+    bool match = CFEqual(uid, kHonestEQ_UID);
+    CFRelease(uid);
+    if (match) {
+        // Cache the fresh ID so subsequent calls hit the fast path.
+        gHonestEQ_ID = id;
+    }
+    return match;
+}
+
 
 static AudioObjectID find_device_by_name(CFStringRef target_name) {
     AudioObjectPropertyAddress addr = {
@@ -519,6 +618,11 @@ static AudioUnit setup_auhal(AudioObjectID device_id, int dir) {
         CHECK(AudioUnitSetProperty(unit, kAudioOutputUnitProperty_EnableIO,
                                    kAudioUnitScope_Output, 0, &disable, sizeof(disable)),
               "disable output bus (for input unit)");
+    } else {
+        // Do not rely on AUHAL defaults for a physical device with a mic.
+        CHECK(AudioUnitSetProperty(unit, kAudioOutputUnitProperty_EnableIO,
+                                   kAudioUnitScope_Input, 1, &disable, sizeof(disable)),
+              "disable input bus (for output unit)");
     }
 
     CHECK(AudioUnitSetProperty(unit, kAudioOutputUnitProperty_CurrentDevice,
@@ -578,9 +682,37 @@ static void configure_output_callback(AudioUnit unit) {
           "set render callback");
 }
 
+static _Atomic bool gPipelineRebuilding = false;
+
+// Keep operation-specific failures visible. A denied/revoked permission is
+// a clean stop, so launchd does not turn it into a repeated consent loop.
+static bool start_pipeline_units(void) {
+    OSStatus status = AudioUnitInitialize(gInputUnit);
+    const char* operation = "initialize input";
+    if (status == noErr) { operation = "initialize output"; status = AudioUnitInitialize(gOutputUnit); }
+    if (status == noErr) { operation = "start input"; status = AudioOutputUnitStart(gInputUnit); }
+    if (status == noErr) { operation = "start output"; status = AudioOutputUnitStart(gOutputUnit); }
+    if (status == noErr) return true;
+    fprintf(stderr, "[audio] %s failed (status=%d, pid=%d).\n", operation, (int)status, getpid());
+    if (gInputUnit) AudioOutputUnitStop(gInputUnit);
+    if (gOutputUnit) AudioOutputUnitStop(gOutputUnit);
+    if (!honesteq_microphone_authorized()) {
+        fprintf(stderr, "[permission] Access unavailable. Stopping without an automatic retry.\n");
+        exit(0);
+    }
+    return false;
+}
+
 // Tear down and rebuild both AUHALs at the current gSampleRate.
 // Called by the rate-change listener when the output device rate changes.
 static void rebuild_pipeline(void) {
+    // Never display a consent dialog from a device-change callback.
+    if (!honesteq_microphone_authorized()) {
+        fprintf(stderr, "[permission] Access revoked. Stopping without an automatic retry.\n");
+        exit(0);
+    }
+    atomic_store(&gPipelineRebuilding, true);
+    write_routing_plist(""); // Do not advertise the old route while replacing it.
     if (gInputUnit) {
         AudioOutputUnitStop(gInputUnit);
         AudioUnitUninitialize(gInputUnit);
@@ -612,13 +744,14 @@ static void rebuild_pipeline(void) {
     gOutputUnit = setup_auhal(gOutput_ID, 0);
     configure_output_callback(gOutputUnit);
 
-    if (AudioUnitInitialize(gInputUnit)  != noErr ||
-        AudioUnitInitialize(gOutputUnit) != noErr ||
-        AudioOutputUnitStart(gInputUnit)  != noErr ||
-        AudioOutputUnitStart(gOutputUnit) != noErr) {
+    if (!start_pipeline_units()) {
         fprintf(stderr, "[rate] AUHAL rebuild failed.\n");
+        atomic_store(&gPipelineRebuilding, false);
         return;
     }
+    atomic_store(&gPipelineRebuilding, false);
+    update_rate_listener(gOutput_ID);
+    write_routing_plist(gOutputDeviceName);
     fprintf(stderr, "[rate] pipeline rebuilt at %.1f Hz.\n", gSampleRate);
 }
 
@@ -628,35 +761,22 @@ static void rebuild_pipeline(void) {
 static _Atomic bool gOutputDeviceMissing = false;
 
 // ---------------------------------------------------------------------------
-// Debounced rebuild.
-//
-// macOS fires many CoreAudio property listeners in cascade for a single
-// physical event (headphone plug/unplug fires kAudioHardwarePropertyDevices,
-// kAudioDevicePropertyNominalSampleRate, kAudioObjectPropertyName, and
-// several others in ~50 ms). Each listener naively calling rebuild_pipeline()
-// creates a fresh input AUHAL — and macOS shows the microphone permission
-// dialog once per new input AUHAL if permission isn't persistently granted.
-// Result: 6 "allow mic access" prompts per replug.
-//
-// Debounce coalesces every rebuild request within `kRebuildDebounceMs` into
-// a single pipeline rebuild, so one physical event → one AUHAL creation →
-// one prompt (at most, once ever if the user grants persistent permission).
+// Debounced rebuild: every event advances a generation, so the rebuild
+// waits for 300 ms after the latest request rather than after the first.
+// This reduces unnecessary input recreation; it does not grant permission.
 // ---------------------------------------------------------------------------
 #define kRebuildDebounceMs  300
 
-static _Atomic bool gRebuildScheduled = false;
+static _Atomic uint64_t gRebuildGeneration = 0;
 
 static void schedule_debounced_rebuild(const char* reason) {
-    bool expected = false;
-    if (!atomic_compare_exchange_strong(&gRebuildScheduled, &expected, true)) {
-        // Rebuild already pending; coalesce this request into it.
-        return;
-    }
-    fprintf(stderr, "[rebuild] scheduled in %d ms (reason: %s)\n",
-            kRebuildDebounceMs, reason ? reason : "unspecified");
+    uint64_t generation = atomic_fetch_add(&gRebuildGeneration, 1) + 1;
+    fprintf(stderr, "[rebuild] generation=%llu scheduled in %d ms (reason: %s, pid=%d)\n",
+            (unsigned long long)generation, kRebuildDebounceMs,
+            reason ? reason : "unspecified", getpid());
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, kRebuildDebounceMs * NSEC_PER_MSEC),
                    dispatch_get_main_queue(), ^{
-        atomic_store(&gRebuildScheduled, false);
+        if (generation != atomic_load(&gRebuildGeneration)) return;
         // Skip if device is legitimately missing — we'll rebuild on reconnect.
         if (atomic_load(&gOutputDeviceMissing)) {
             fprintf(stderr, "[rebuild] skipped — output device still missing.\n");
@@ -777,11 +897,48 @@ static bool device_still_present(AudioObjectID id) {
     return present;
 }
 
-static OSStatus device_list_changed(AudioObjectID id, UInt32 n,
-                                    const AudioObjectPropertyAddress addrs[],
-                                    void* user) {
-    (void)id; (void)n; (void)addrs; (void)user;
+// All route transitions run on the main queue, alongside rebuilds.
+static void adopt_output_device(AudioObjectID device, const char* name, const char* reason) {
+    if (gOutputUnit) AudioOutputUnitStop(gOutputUnit);
+    if (gInputUnit) AudioOutputUnitStop(gInputUnit);
+    write_routing_plist("");
+    snprintf(g_resolved_device_name, sizeof(g_resolved_device_name), "%s", name);
+    gOutput_ID = device;
+    atomic_store(&gOutputDeviceMissing, false);
+    daemon_state_mark_dirty();
+    sync_honesteq_rate_to_output();
+    apply_profile_for_device(gOutputDeviceName);
+    schedule_debounced_rebuild(reason);
+}
+
+static AudioObjectID find_output_fallback(void) {
+    // The default is often HonestEQ. Find actual built-in speaker hardware
+    // independently so an unplug does not leave us waiting on the virtual output.
+    AudioObjectID speakers = honesteq_find_builtin_speakers();
+    if (speakers != kAudioObjectUnknown) return speakers;
+    AudioObjectID fallback = get_default_output_device();
+    if (fallback != kAudioObjectUnknown && !is_honesteq_device(fallback) &&
+        device_still_present(fallback)) return fallback;
+    return kAudioObjectUnknown;
+}
+
+static void reconcile_output_devices(void) {
     bool was_missing = atomic_load(&gOutputDeviceMissing);
+
+    if (g_reconnect_device_name[0]) {
+        CFStringRef name = CFStringCreateWithCString(NULL, g_reconnect_device_name,
+                                                     kCFStringEncodingUTF8);
+        AudioObjectID returning = name ? find_device_by_name(name) : kAudioObjectUnknown;
+        if (name) CFRelease(name);
+        if (returning != kAudioObjectUnknown && device_still_present(returning)) {
+            char restored_name[256];
+            snprintf(restored_name, sizeof(restored_name), "%s", g_reconnect_device_name);
+            g_reconnect_device_name[0] = '\0';
+            fprintf(stderr, "[device] '%s' reconnected — restoring headphone route.\n", restored_name);
+            adopt_output_device(returning, restored_name, "previous output reconnected");
+            return;
+        }
+    }
 
     // First try to re-resolve by name — object IDs shift when devices are
     // disconnected and reconnected. `gOutput_ID` may point at stale state.
@@ -794,32 +951,52 @@ static OSStatus device_list_changed(AudioObjectID id, UInt32 n,
     }
 
     if (fresh == kAudioObjectUnknown || !device_still_present(fresh)) {
-        // Device is gone.
+        AudioObjectID fallback = find_output_fallback();
+        if (fallback != kAudioObjectUnknown) {
+            char fallback_name[256] = {0};
+            if (device_id_to_name(fallback, fallback_name, sizeof(fallback_name))) {
+                fprintf(stderr,
+                        "[device] '%s' disconnected — falling back to '%s'.\n",
+                        gOutputDeviceName ? gOutputDeviceName : "(unknown)",
+                        fallback_name);
+                if (!g_reconnect_device_name[0] && gOutputDeviceName) {
+                    snprintf(g_reconnect_device_name, sizeof(g_reconnect_device_name),
+                             "%s", gOutputDeviceName);
+                }
+                adopt_output_device(fallback, fallback_name, "routing target fallback");
+                return;
+            }
+        }
+        // No usable fallback — really pause.
         if (!was_missing) {
             fprintf(stderr, "[device] output '%s' disconnected — pausing pipeline.\n",
                     gOutputDeviceName ? gOutputDeviceName : "(unknown)");
             if (gOutputUnit) AudioOutputUnitStop(gOutputUnit);
             if (gInputUnit)  AudioOutputUnitStop(gInputUnit);
             atomic_store(&gOutputDeviceMissing, true);
+            write_routing_plist("");
         }
-        return noErr;
+        return;
     }
 
     // Device is present. If the ID changed or we were previously missing,
-    // rebuild the pipeline against the fresh ID. Uses the debounced rebuild
-    // so cascaded listener fires (a single plug/unplug can fire the device
-    // list listener 3-6 times in quick succession) coalesce into ONE actual
-    // rebuild — which means ONE input-AUHAL creation, which means at most
-    // ONE microphone permission prompt.
+    // rebuild against the fresh ID. Consent remains independent of routing.
     if (fresh != gOutput_ID || was_missing) {
         fprintf(stderr, "[device] output '%s' available (id=%u%s) — scheduling rebuild.\n",
                 gOutputDeviceName ? gOutputDeviceName : "(unknown)",
                 fresh,
                 was_missing ? ", after reconnect" : "");
-        gOutput_ID = fresh;
-        atomic_store(&gOutputDeviceMissing, false);
-        schedule_debounced_rebuild(was_missing ? "device reconnect" : "device id changed");
+        char current_name[256];
+        snprintf(current_name, sizeof(current_name), "%s", gOutputDeviceName);
+        adopt_output_device(fresh, current_name, was_missing ? "device reconnect" : "device id changed");
     }
+}
+
+static OSStatus device_list_changed(AudioObjectID id, UInt32 n,
+                                    const AudioObjectPropertyAddress addrs[],
+                                    void* user) {
+    (void)id; (void)n; (void)addrs; (void)user;
+    dispatch_async(dispatch_get_main_queue(), ^{ reconcile_output_devices(); });
     return noErr;
 }
 
@@ -836,6 +1013,156 @@ static void setup_device_availability_listener(void) {
     } else {
         fprintf(stderr, "Device availability listener registered — auto-pauses on unplug, resumes on replug.\n");
     }
+}
+
+// ---------------------------------------------------------------------------
+// Default-output-device listener (M6 step 6).
+//
+// Fires whenever macOS's system default output changes — i.e. when the user
+// picks a different output device in Sound settings, or plugs in headphones
+// that auto-elevate to default. Complements device_list_changed:
+//   device_list_changed = a device appeared/disappeared
+//   default_output_changed = the user's chosen output changed
+//
+// Both feed into the same routing-target update logic: whenever the target
+// physical device changes, we look up its DeviceProfiles entry and apply
+// the mapped profile.
+//
+// Priority rules (M6 step 7):
+//   1. If new default is HonestEQ itself → user explicitly wants HonestEQ
+//      routing; keep the previously-tracked physical target.
+//   2. If new default is any other device → adopt it as the routing target,
+//      write to daemon-state.plist, apply per-device profile, rebuild.
+//
+// This is the mechanism that makes plug-in-headphones "just work" without
+// touching the app: macOS elevates the headphones to default → we notice →
+// we route to them + apply their profile automatically.
+// ---------------------------------------------------------------------------
+static void reconcile_default_output(void) {
+    AudioObjectID new_default = get_default_output_device();
+    if (new_default == kAudioObjectUnknown) return;
+
+    // User picked HonestEQ itself — keep existing routing target.
+    if (is_honesteq_device(new_default)) {
+        fprintf(stderr, "[default] user picked HonestEQ as system output; "
+                        "keeping routing target '%s'.\n",
+                gOutputDeviceName ? gOutputDeviceName : "(none)");
+        if (atomic_load(&gOutputDeviceMissing)) reconcile_output_devices();
+        return;
+    }
+
+    // Real device — adopt as routing target.
+    char new_name[256] = {0};
+    if (!device_id_to_name(new_default, new_name, sizeof(new_name))) {
+        fprintf(stderr, "[default] new default output id=%u; name unresolved.\n",
+                new_default);
+        return;
+    }
+
+    if (strcmp(new_name, g_resolved_device_name) == 0) {
+        // No-op: same as current target (rare, but property listeners can fire
+        // redundantly on some macOS versions).
+        return;
+    }
+
+    fprintf(stderr, "[default] system default output changed: '%s' -> '%s'\n",
+            g_resolved_device_name, new_name);
+
+    if (!device_still_present(gOutput_ID) &&
+        new_default == honesteq_find_builtin_speakers()) {
+        // macOS may report its automatic speaker switch before the device-list
+        // callback. Preserve the same return-to-headphones behavior in either order.
+        if (!g_reconnect_device_name[0]) {
+            snprintf(g_reconnect_device_name, sizeof(g_reconnect_device_name),
+                     "%s", g_resolved_device_name);
+        }
+    } else {
+        g_reconnect_device_name[0] = '\0';
+    }
+    adopt_output_device(new_default, new_name, "default-output change");
+}
+
+static OSStatus default_output_changed(AudioObjectID id, UInt32 n,
+                                       const AudioObjectPropertyAddress addrs[],
+                                       void* user) {
+    (void)id; (void)n; (void)addrs; (void)user;
+    dispatch_async(dispatch_get_main_queue(), ^{ reconcile_default_output(); });
+    return noErr;
+}
+
+static void setup_default_output_listener(void) {
+    AudioObjectPropertyAddress addr = {
+        kAudioHardwarePropertyDefaultOutputDevice,
+        kAudioObjectPropertyScopeGlobal,
+        kAudioObjectPropertyElementMain,
+    };
+    OSStatus s = AudioObjectAddPropertyListener(kAudioObjectSystemObject, &addr,
+                                                default_output_changed, NULL);
+    if (s != noErr) {
+        fprintf(stderr, "WARNING: could not register default-output listener (status=%d).\n",
+                (int)s);
+    } else {
+        fprintf(stderr, "Default-output listener registered — auto-adopts newly-selected devices as routing target.\n");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Routing.plist writer (M6 step 8).
+//
+// Writes the current routing target device name to a shared file the driver
+// polls (see driver/HonestEQDriver.c). The driver uses this to update its
+// own `kAudioObjectPropertyName` at runtime — so the Sound settings list
+// shows "HonestEQ (External Headphones)" or "HonestEQ (MacBook Speakers)"
+// depending on where audio is actually going.
+//
+// Path: /Library/Application Support/HonestEQ/routing.plist
+//   (system-wide dir with 0777 perms — coreaudiod (_coreaudiod user)
+//   can read here without extra permissions)
+//
+// Written atomically: .tmp → rename() → chmod 0666.
+// ---------------------------------------------------------------------------
+#define kRoutingPlistPath "/Library/Application Support/HonestEQ/routing.plist"
+
+static void write_routing_plist(const char* target_name) {
+    if (!target_name) target_name = "";
+
+    // Safety net: never write our own name into routing.plist. If the
+    // daemon ever misidentifies HonestEQ as a physical device (e.g., stale
+    // cached ID after a coreaudiod restart), this stops the double-wrap
+    // "HonestEQ (HonestEQ (...))" bug at the source. Empty target is
+    // preferable to a recursive name.
+    if (strncmp(target_name, "HonestEQ", 8) == 0) {
+        fprintf(stderr, "[routing] refusing to write self-referencing target '%s'\n",
+                target_name);
+        target_name = "";
+    }
+
+    CFMutableDictionaryRef dict = CFDictionaryCreateMutable(
+        NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    if (!dict) return;
+
+    CFStringRef name = CFStringCreateWithCString(NULL, target_name, kCFStringEncodingUTF8);
+    if (name) {
+        CFDictionarySetValue(dict, CFSTR("targetName"), name);
+        CFRelease(name);
+    }
+    CFDataRef data = CFPropertyListCreateData(
+        NULL, dict, kCFPropertyListXMLFormat_v1_0, 0, NULL);
+    CFRelease(dict);
+    if (!data) return;
+
+    const char* tmp = kRoutingPlistPath ".tmp";
+    FILE* f = fopen(tmp, "wb");
+    if (f) {
+        fwrite(CFDataGetBytePtr(data), 1, (size_t)CFDataGetLength(data), f);
+        fflush(f);
+        fsync(fileno(f));
+        fclose(f);
+        rename(tmp, kRoutingPlistPath);
+        // 0666: driver reads it as _coreaudiod, user process (this) writes.
+        chmod(kRoutingPlistPath, 0666);
+    }
+    CFRelease(data);
 }
 
 // ---------------------------------------------------------------------------
@@ -885,6 +1212,230 @@ static void reload_active_profile(void) {
 }
 
 // ---------------------------------------------------------------------------
+// Per-device profile auto-switching (M6 stage 1 — daemon side).
+//
+// Reads ~/Library/Application Support/HonestEQ/DeviceProfiles.plist and
+// applies the profile mapped to the current physical output device. Fires
+// on any device-availability change so plug/unplug automatically picks up
+// the right EQ (Sennheiser blend on wired headphones, flat on speakers,
+// AirPods tuning on BT, etc.) with zero manual intervention.
+//
+// DeviceProfiles.plist schema (created and edited by the app):
+//   {
+//       "External Headphones":  { profile: "sony_ch720n_neutral_sennheiser",
+//                                 enabled: true },
+//       "MacBook Air Speakers": { profile: "",  enabled: false }
+//   }
+//
+// Semantics:
+//   - Device in map + enabled=true + profile file exists → apply that profile
+//   - Device in map + enabled=false                       → flat/bypass
+//   - Device not in map                                   → flat/bypass
+//   - Profile file missing                                → flat/bypass + warn
+//
+// Flat/bypass writes a synthesized zero-gain 31-band profile so the biquad
+// chain effectively passes audio through unchanged. Zero mental model gap
+// with the rest of the daemon (still a normal profile, still hot-swapped
+// via reload_active_profile).
+// ---------------------------------------------------------------------------
+
+typedef struct {
+    bool  found;
+    bool  enabled;
+    char  profile_name[256];   // base name only; ".txt" appended when loading
+} DeviceProfileEntry;
+
+// Return the profile mapping for a given device name (as reported by
+// CoreAudio). If the plist is missing or the device isn't listed,
+// returns .found = false — caller treats as unmapped/flat.
+static DeviceProfileEntry lookup_device_profile(const char* device_name) {
+    DeviceProfileEntry result = { .found = false, .enabled = false, .profile_name = {0} };
+    if (!device_name) return result;
+
+    const char* home = getenv("HOME");
+    if (!home) return result;
+
+    char path[1024];
+    snprintf(path, sizeof(path),
+             "%s/Library/Application Support/HonestEQ/DeviceProfiles.plist", home);
+
+    CFURLRef url = CFURLCreateFromFileSystemRepresentation(
+        NULL, (const UInt8*)path, strlen(path), false);
+    if (!url) return result;
+
+    CFReadStreamRef stream = CFReadStreamCreateWithFile(NULL, url);
+    CFRelease(url);
+    if (!stream || !CFReadStreamOpen(stream)) {
+        if (stream) CFRelease(stream);
+        return result;
+    }
+
+    CFPropertyListRef plist = CFPropertyListCreateWithStream(
+        NULL, stream, 0, kCFPropertyListImmutable, NULL, NULL);
+    CFReadStreamClose(stream);
+    CFRelease(stream);
+    if (!plist) return result;
+    if (CFGetTypeID(plist) != CFDictionaryGetTypeID()) {
+        CFRelease(plist);
+        return result;
+    }
+
+    CFDictionaryRef root = (CFDictionaryRef)plist;
+    CFStringRef key = CFStringCreateWithCString(NULL, device_name, kCFStringEncodingUTF8);
+    if (!key) { CFRelease(plist); return result; }
+
+    CFDictionaryRef entry = (CFDictionaryRef)CFDictionaryGetValue(root, key);
+    CFRelease(key);
+    if (!entry || CFGetTypeID(entry) != CFDictionaryGetTypeID()) {
+        CFRelease(plist);
+        return result;
+    }
+
+    result.found = true;
+
+    CFBooleanRef enabled_b = (CFBooleanRef)CFDictionaryGetValue(entry, CFSTR("enabled"));
+    if (enabled_b && CFGetTypeID(enabled_b) == CFBooleanGetTypeID()) {
+        result.enabled = CFBooleanGetValue(enabled_b);
+    }
+
+    CFStringRef profile = (CFStringRef)CFDictionaryGetValue(entry, CFSTR("profile"));
+    if (profile && CFGetTypeID(profile) == CFStringGetTypeID()) {
+        CFStringGetCString(profile, result.profile_name,
+                           sizeof(result.profile_name), kCFStringEncodingUTF8);
+    }
+
+    CFRelease(plist);
+    return result;
+}
+
+// The canonical 31-band grid we write for flat/bypass profiles. Matches
+// AppState.defaultBands() on the Swift side so app UI and daemon agree on
+// what "flat" looks like structurally.
+static const double kDefaultBandFreqs[31] = {
+    20, 25, 32, 40, 50, 63, 80, 101, 127, 160,
+    202, 254, 320, 403, 508, 640, 806, 1016, 1280, 1613,
+    2032, 2560, 3225, 4064, 5120, 6451, 8127, 10240,
+    12902, 16255, 20480
+};
+
+// Write a fresh flat profile at active_profile.txt — 31 bands at 0 dB,
+// preamp 0. The biquad chain still runs but each peaking filter with 0 dB
+// gain is an identity operation, so audio passes through unmodified.
+// Used as the "EQ off" state when the routing target's per-device config
+// says (profile: null/flat) or (enabled: false).
+static void write_flat_active_profile(void) {
+    FILE* f = fopen(g_profile_path, "w");
+    if (!f) {
+        fprintf(stderr, "[device-profile] failed to write flat profile to %s\n",
+                g_profile_path);
+        return;
+    }
+    fprintf(f, "# HonestEQ — EQ off (device configured to bypass)\n\n");
+    fprintf(f, "Preamp: 0 dB\n\n");
+    for (int i = 0; i < 31; ++i) {
+        fprintf(f, "Filter %d: ON PK Fc %g Hz Gain 0.0 dB Q 4.32\n",
+                i + 1, kDefaultBandFreqs[i]);
+    }
+    fclose(f);
+}
+
+// Copy Profiles/<profile_name>.txt over active_profile.txt. Returns true
+// on success.
+static bool load_named_profile_into_active(const char* profile_name) {
+    const char* home = getenv("HOME");
+    if (!home) return false;
+
+    char src_path[1024];
+    snprintf(src_path, sizeof(src_path),
+             "%s/Library/Application Support/HonestEQ/Profiles/%s.txt",
+             home, profile_name);
+
+    FILE* src = fopen(src_path, "r");
+    if (!src) {
+        fprintf(stderr, "[device-profile] source profile not found: %s\n", src_path);
+        return false;
+    }
+    FILE* dst = fopen(g_profile_path, "w");
+    if (!dst) {
+        fclose(src);
+        return false;
+    }
+    char buf[4096];
+    size_t n;
+    while ((n = fread(buf, 1, sizeof(buf), src)) > 0) {
+        fwrite(buf, 1, n, dst);
+    }
+    fclose(src);
+    fclose(dst);
+    return true;
+}
+
+// Public entry point — call this on any physical-device change. Looks up
+// the device in DeviceProfiles.plist and applies the mapped profile, or
+// falls back to a flat/bypass profile if unmapped/disabled/broken.
+//
+// After writing active_profile.txt, calls reload_active_profile() to
+// atomically hot-swap the biquad chain — no audio interruption.
+// Track the last device we auto-applied a profile for, so multiple listener
+// fires for the same physical connection don't rewrite active_profile.txt
+// on every event (BT reconnects, name property re-notifications, etc.).
+static char g_last_applied_device[256] = {0};
+
+static void apply_profile_for_device(const char* device_name) {
+    if (!device_name || device_name[0] == '\0') return;
+
+    // Skip if we already applied for this exact device — silent no-op so
+    // the debounced device listeners don't spam profile reloads.
+    if (strcmp(device_name, g_last_applied_device) == 0) return;
+
+    // Per-device state has two knobs: `profile` (pointer to a shared
+    // Profiles/<name>.txt file, or empty/null/"flat") and `enabled`
+    // (on/off toggle). Both must be set for the EQ to shape audio;
+    // otherwise EQ turns internally off (flat passthrough — biquad chain
+    // runs but each 0-gain peaking filter is an identity operation).
+    //
+    // macOS's default output stays HonestEQ in both modes. We only ever
+    // change HonestEQ's internal routing target (which physical device it
+    // pipes to). Never touch the user's system-level default choice.
+    //
+    // Profiles are single-unit files in Profiles/<name>.txt. Multiple
+    // devices can reference the same file — DeviceProfiles.plist just
+    // stores per-device (profile pointer, enabled).
+    DeviceProfileEntry e = lookup_device_profile(device_name);
+
+    bool eq_on = e.enabled
+              && e.profile_name[0] != '\0'
+              && strcmp(e.profile_name, "flat") != 0;
+
+    if (eq_on && !e.found) eq_on = false;   // unmapped device = EQ off
+
+    if (eq_on) {
+        if (load_named_profile_into_active(e.profile_name)) {
+            fprintf(stderr, "[device-profile] '%s' → '%s' (EQ on).\n",
+                    device_name, e.profile_name);
+        } else {
+            fprintf(stderr,
+                    "[device-profile] '%s' → '%s' failed to load, turning EQ off.\n",
+                    device_name, e.profile_name);
+            write_flat_active_profile();
+        }
+    } else {
+        const char* why = !e.found                    ? "device unmapped" :
+                          !e.enabled                  ? "toggled off" :
+                          strcmp(e.profile_name, "flat") == 0 ? "profile = flat" :
+                                                        "null profile";
+        fprintf(stderr, "[device-profile] '%s' — %s (EQ off, flat passthrough).\n",
+                device_name, why);
+        write_flat_active_profile();
+    }
+
+    snprintf(g_last_applied_device, sizeof(g_last_applied_device), "%s", device_name);
+    // The audio lifecycle publishes the driver label after successful start.
+    // Profile deduplication must not suppress reconnect/name updates.
+    reload_active_profile();
+}
+
+// ---------------------------------------------------------------------------
 // SIGHUP-triggered output-device switch.
 //
 // Re-reads daemon-state.plist and, if the outputDeviceName has changed
@@ -912,6 +1463,7 @@ static void check_and_apply_device_change(void) {
 
     fprintf(stderr, "[reload] output device change requested: '%s' -> '%s'\n",
             g_resolved_device_name, new_name);
+    g_reconnect_device_name[0] = '\0';
 
     // Commit the new name to the buffer so all listeners (power, device-
     // availability, log lines) reference the new device from now on.
@@ -932,12 +1484,11 @@ static void check_and_apply_device_change(void) {
         atomic_store(&gOutputDeviceMissing, true);
         if (gOutputUnit) AudioOutputUnitStop(gOutputUnit);
         if (gInputUnit)  AudioOutputUnitStop(gInputUnit);
+        write_routing_plist("");
         return;
     }
 
-    gOutput_ID = fresh;
-    atomic_store(&gOutputDeviceMissing, false);
-    schedule_debounced_rebuild("SIGHUP device change");
+    adopt_output_device(fresh, new_name, "SIGHUP device change");
 }
 
 // ---------------------------------------------------------------------------
@@ -1055,7 +1606,7 @@ static void daemon_state_mark_dirty(void) {
         return;
     }
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 500 * NSEC_PER_MSEC),
-                   dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+                   dispatch_get_main_queue(), ^{
         atomic_store(&g_daemon_state_save_pending, false);
         daemon_state_write_synchronous();
     });
@@ -1073,6 +1624,22 @@ static void daemon_state_flush_at_exit(void) {
 // ---------------------------------------------------------------------------
 
 int main(int argc, char** argv) {
+    if (argc == 2 && strcmp(argv[1], "--speaker-fallback") == 0) {
+        AudioObjectID speakers = honesteq_find_builtin_speakers();
+        char name[256];
+        if (!device_id_to_name(speakers, name, sizeof(name))) return 1;
+        printf("speaker-fallback=%s (id=%u)\n", name, speakers);
+        return 0; // Read-only diagnostics: no consent request or audio setup.
+    }
+    if (argc == 2 && strcmp(argv[1], "--permission-status") == 0) {
+        bool allowed = honesteq_microphone_authorized();
+        fprintf(stdout, "microphone=%s\n", allowed ? "authorized" : "not-authorized");
+        return allowed ? 0 : 1;
+    }
+    // No AUHAL or watchdog may run while consent is unresolved. Returning
+    // success on denial deliberately disables launchd's failure restart.
+    if (!honesteq_microphone_authorize()) return 0;
+
     daemon_state_path_init();
     atexit(daemon_state_flush_at_exit);
 
@@ -1160,6 +1727,18 @@ int main(int argc, char** argv) {
     // launchd's own 3 s throttle then handles the retry across restart.
     CFStringRef target = CFStringCreateWithCString(NULL, gOutputDeviceName, kCFStringEncodingUTF8);
     AudioObjectID output_dev = find_device_by_name(target);
+    if (output_dev == kAudioObjectUnknown && !cli_device) {
+        AudioObjectID fallback = find_output_fallback();
+        char name[256];
+        if (device_id_to_name(fallback, name, sizeof(name))) {
+            snprintf(g_reconnect_device_name, sizeof(g_reconnect_device_name), "%s", gOutputDeviceName);
+            fprintf(stderr, "[device] saved output '%s' unavailable — starting on '%s'.\n",
+                    gOutputDeviceName, name);
+            snprintf(g_resolved_device_name, sizeof(g_resolved_device_name), "%s", name);
+            output_dev = fallback;
+            daemon_state_mark_dirty();
+        }
+    }
     if (output_dev == kAudioObjectUnknown) {
         fprintf(stderr, "Output device '%s' not present yet — waiting up to 30 s...\n",
                 gOutputDeviceName);
@@ -1277,6 +1856,10 @@ int main(int argc, char** argv) {
     // Publish to the audio thread. Must happen BEFORE AudioOutputUnitStart
     // so the input callback never sees a NULL bridge.
     atomic_store_explicit(&gEq, initial_eq, memory_order_release);
+    // Select the destination's profile before starting audio, especially when
+    // startup has fallen back from headphones to speakers.
+    if (gOutputDeviceName) apply_profile_for_device(gOutputDeviceName);
+    initial_eq = atomic_load_explicit(&gEq, memory_order_acquire);
     // ---------------------------------------------------------------------
     if ((Float64)gSampleRate != out_rate) {
         fprintf(stderr, "  Note: rates differ — AUHAL will resample internally.\n");
@@ -1292,8 +1875,7 @@ int main(int argc, char** argv) {
     gOutputUnit = setup_auhal(output_dev, 0);
     configure_output_callback(gOutputUnit);
 
-    CHECK(AudioUnitInitialize(gInputUnit),  "init input unit");
-    CHECK(AudioUnitInitialize(gOutputUnit), "init output unit");
+    if (!start_pipeline_units()) return 1;
 
     // Diagnostic: print the actual formats AUHAL settled on (may differ
     // from what we requested if the device only supports specific formats).
@@ -1315,31 +1897,18 @@ int main(int argc, char** argv) {
     DUMP_ASBD(gOutputUnit, kAudioUnitScope_Input,  0, "output unit bus 0 input  (from us)");
     DUMP_ASBD(gOutputUnit, kAudioUnitScope_Output, 0, "output unit bus 0 output (to device)");
 
-    CHECK(AudioOutputUnitStart(gInputUnit),  "start input unit");
-    CHECK(AudioOutputUnitStart(gOutputUnit), "start output unit");
-
     // Register a live listener on the OUTPUT device's rate. If macOS / Apple
     // Music / etc. changes the External Headphones rate (44.1 ↔ 48 ↔ 192 kHz),
     // we mirror that onto HonestEQ so the whole pipeline stays single-rate.
-    {
-        AudioObjectPropertyAddress a = {
-            kAudioDevicePropertyNominalSampleRate,
-            kAudioObjectPropertyScopeGlobal,
-            kAudioObjectPropertyElementMain,
-        };
-        OSStatus s = AudioObjectAddPropertyListener(output_dev, &a,
-                                                    rate_change_listener, NULL);
-        if (s != noErr) {
-            fprintf(stderr, "WARNING: could not register rate-change listener (status=%d)\n", (int)s);
-        } else {
-            fprintf(stderr, "Live rate-following: enabled (HonestEQ will mirror output device rate).\n");
-        }
-    }
+    update_rate_listener(output_dev);
+    write_routing_plist(gOutputDeviceName);
 
     // Stability handlers — sleep/wake (A), device availability (B).
     // The watchdog (D) is set up alongside the stats timer further down.
     setup_power_notifications();
     setup_device_availability_listener();
+    // Auto-adopt when the user picks a different device in Sound settings.
+    setup_default_output_listener();
 
     if (eq_bridge_has_profile(initial_eq)) {
         fprintf(stderr, "HonestEQ daemon running — DSP active (%d bands, preamp %+0.2f dB).\n",
@@ -1389,9 +1958,13 @@ int main(int argc, char** argv) {
 
         // --- Watchdog ---
         bool device_gone = atomic_load(&gOutputDeviceMissing);
-        if (device_gone) {
+        if (device_gone || atomic_load(&gPipelineRebuilding)) {
             watchdog_stall_ticks = 0;   // paused-on-purpose, not stuck
         } else if (d_w == 0) {
+            if (!honesteq_microphone_authorized()) {
+                fprintf(stderr, "[permission] Input access unavailable. Stopping without an automatic retry.\n");
+                exit(0);
+            }
             watchdog_stall_ticks++;
             fprintf(stderr, "[watchdog] no input frames this tick (%d/%d)\n",
                     watchdog_stall_ticks, kWatchdogStallTimeoutTicks);
@@ -1424,7 +1997,7 @@ int main(int argc, char** argv) {
     signal(SIGHUP, SIG_IGN);
     dispatch_source_t sig_src = dispatch_source_create(
         DISPATCH_SOURCE_TYPE_SIGNAL, SIGHUP, 0,
-        dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
+        dispatch_get_main_queue());
     dispatch_source_set_event_handler(sig_src, ^{
         // Two SIGHUP responsibilities:
         //   1. Hot-swap the active profile if active_profile.txt changed.

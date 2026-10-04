@@ -1,159 +1,94 @@
-#!/bin/bash
-# Install HonestEQ daemon as a launchd LaunchAgent.
-#
-# Also prompts for microphone access up-front (macOS treats our input AUHAL
-# as microphone use, even though it's just loopback from the HonestEQ virtual
-# device). Getting this once at install time means the daemon runs silently
-# afterwards — no permission dialogs during headphone plug/unplug cycles.
-#
-# After running: daemon auto-starts on login, auto-restarts on crash, and
-# auto-recovers from sleep/wake or headphone disconnect via the daemon's
-# internal watchdog + exit-and-restart mechanism.
-#
-# Logs: /tmp/honesteq-daemon.log
-set -e
+#!/usr/bin/env bash
+# Install the signed audio helper once. Its normal launchd process owns
+# microphone onboarding; no temporary capture process or permission timeout.
+set -euo pipefail
 
-PLIST_NAME="com.honesteq.daemon.plist"
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-SRC="$SCRIPT_DIR/$PLIST_NAME"
-DST="$HOME/Library/LaunchAgents/$PLIST_NAME"
+SOURCE_APP="$SCRIPT_DIR/../build/HonestEQAudio.app"
+SOURCE_PLIST="$SCRIPT_DIR/com.honesteq.daemon.plist"
+SUPPORT_DIR="$HOME/Library/Application Support/HonestEQ"
+AUDIO_DIR="$SUPPORT_DIR/Audio"
+APP_DEST="$AUDIO_DIR/HonestEQAudio.app"
+PLIST_DEST="$HOME/Library/LaunchAgents/com.honesteq.daemon.plist"
+SERVICE="gui/$(id -u)/com.honesteq.daemon"
 
-if [ ! -f "$SRC" ]; then
-    echo "ERROR: $SRC not found."
+if [ ! -x "$SOURCE_APP/Contents/MacOS/honesteq-daemon" ]; then
+    echo "Build the audio helper first: cd \"$SCRIPT_DIR/..\" && make"
+    exit 1
+fi
+if [ ! -d "/Library/Audio/Plug-Ins/HAL/HonestEQ.driver" ]; then
+    echo "Install the HonestEQ HAL driver first."
     exit 1
 fi
 
-# Ensure the daemon binary exists before installing.
-DAEMON_BIN="$SCRIPT_DIR/../build/honesteq-daemon"
-if [ ! -x "$DAEMON_BIN" ]; then
-    echo "WARNING: daemon binary not found at $DAEMON_BIN"
-    echo "  Run:  cd \"$SCRIPT_DIR/..\" && make"
-    echo "  Then re-run this script."
-    exit 2
+codesign --verify --strict --all-architectures "$SOURCE_APP"
+mkdir -p "$AUDIO_DIR" "$HOME/Library/LaunchAgents" "$SUPPORT_DIR/InstallBackups"
+STAGE_DIR="$(mktemp -d "$AUDIO_DIR/.install.XXXXXX")"
+BACKUP_DIR="$(mktemp -d "$SUPPORT_DIR/InstallBackups/permissions.XXXXXX")"
+ditto "$SOURCE_APP" "$STAGE_DIR/HonestEQAudio.app"
+codesign --verify --strict --all-architectures "$STAGE_DIR/HonestEQAudio.app"
+cp "$SOURCE_PLIST" "$STAGE_DIR/agent.plist"
+/usr/libexec/PlistBuddy -c "Set :ProgramArguments:0 $APP_DEST/Contents/MacOS/honesteq-daemon" "$STAGE_DIR/agent.plist"
+/usr/libexec/PlistBuddy -c "Set :EnvironmentVariables:HOME $HOME" "$STAGE_DIR/agent.plist"
+plutil -lint "$STAGE_DIR/agent.plist"
+if [ -f "$PLIST_DEST" ]; then
+    cp "$PLIST_DEST" "$BACKUP_DIR/agent.plist"
 fi
 
-# Ensure the HAL driver is installed — the daemon won't be able to open its
-# input side without it.
-if [ ! -d "/Library/Audio/Plug-Ins/HAL/HonestEQ.driver" ]; then
-    echo "ERROR: HonestEQ HAL driver not installed at /Library/Audio/Plug-Ins/HAL/"
-    echo "  Run the driver installer first:"
-    echo "    cd $SCRIPT_DIR/../../driver && ./scripts/install.sh"
-    exit 3
-fi
-
-echo "==============================================================="
-echo "  HonestEQ daemon install — 3 steps"
-echo "==============================================================="
-echo ""
-
-# ---------------------------------------------------------------------------
-# Step 1: unload any previous instance so the mic-warmup below sees a clean
-# slate (otherwise the old daemon still owns the AUHAL and macOS won't
-# re-prompt).
-# ---------------------------------------------------------------------------
-echo "[1/3] Stopping any existing HonestEQ daemon..."
-if launchctl list 2>/dev/null | grep -q com.honesteq.daemon; then
-    launchctl unload "$DST" 2>/dev/null || true
-fi
-pkill -9 honesteq-daemon 2>/dev/null || true
-sleep 0.5
-echo "  OK."
-echo ""
-
-# ---------------------------------------------------------------------------
-# Step 2: warm up microphone permission.
-#
-# macOS won't grant mic access via CLI — user has to click Allow in a dialog.
-# We do two things:
-#   (a) Open System Settings → Privacy & Security → Microphone so the user
-#       can see where the permission lives and toggle it explicitly.
-#   (b) Launch the daemon in the background so macOS surfaces the actual
-#       permission prompt (with the "Allow" / "Don't Allow" buttons).
-# Then we wait for the user to confirm, and kill the warm-up daemon so
-# launchd owns the daemon from step 3 onwards.
-# ---------------------------------------------------------------------------
-echo "[2/3] Requesting microphone permission..."
-echo ""
-echo "  A dialog will pop up asking for MICROPHONE access."
-echo "  This is because macOS treats our AUHAL input as mic input, even"
-echo "  though we only read from the HonestEQ virtual device (loopback)."
-echo ""
-echo "  Click ALLOW when the dialog appears."
-echo ""
-echo "  Also opening System Settings → Privacy & Security → Microphone"
-echo "  so you can verify the daemon has permission after clicking Allow."
-echo ""
-
-# Open the Microphone privacy pane.
-open "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone" &
-
-# Launch daemon in background to trigger the prompt.
-"$DAEMON_BIN" "External Headphones" > /tmp/honesteq-install-warmup.log 2>&1 &
-WARMUP_PID=$!
-
-# Give the user 25 seconds to see the prompt, click Allow, and verify.
-echo "  Waiting up to 25 s for you to click Allow..."
-for i in $(seq 1 25); do
-    if ! kill -0 "$WARMUP_PID" 2>/dev/null; then
-        # Daemon exited (either OK'd or failed).
-        break
+WAS_LOADED=0
+if launchctl print "$SERVICE" >/dev/null 2>&1; then WAS_LOADED=1; fi
+INSTALL_STARTED=0
+PREVIOUS_APP_MOVED=0
+NEW_APP_INSTALLED=0
+rollback() {
+    if [ "$INSTALL_STARTED" -eq 1 ]; then
+        launchctl bootout "$SERVICE" 2>/dev/null || true
+        if [ "$NEW_APP_INSTALLED" -eq 1 ] && [ -d "$APP_DEST" ]; then
+            mv "$APP_DEST" "$BACKUP_DIR/failed-HonestEQAudio.app"
+        fi
+        if [ "$PREVIOUS_APP_MOVED" -eq 1 ]; then
+            mv "$BACKUP_DIR/HonestEQAudio.app" "$APP_DEST"
+        fi
+        if [ -f "$BACKUP_DIR/agent.plist" ]; then
+            cp "$BACKUP_DIR/agent.plist" "$PLIST_DEST"
+            if [ "$WAS_LOADED" -eq 1 ]; then
+                launchctl bootstrap "gui/$(id -u)" "$PLIST_DEST" || true
+            fi
+        elif [ -f "$PLIST_DEST" ]; then
+            mv "$PLIST_DEST" "$BACKUP_DIR/failed-agent.plist"
+        fi
     fi
-    sleep 1
-done
+    echo "Installation failed. Backup: $BACKUP_DIR" >&2
+}
+trap rollback ERR
 
-# Kill warm-up daemon; launchd takes over next.
-kill -9 "$WARMUP_PID" 2>/dev/null || true
-wait "$WARMUP_PID" 2>/dev/null || true
-
-echo "  Warm-up finished. Microphone permission should now be granted."
-echo "  Verify: System Settings → Privacy & Security → Microphone."
-echo ""
-
-# ---------------------------------------------------------------------------
-# Step 2.5: seed daemon state.plist with a sensible default device name if
-# no state file exists yet. Without this, the launchd-loaded daemon would
-# have no device to target on first boot.
-# ---------------------------------------------------------------------------
-STATE_DIR="$HOME/Library/Application Support/HonestEQ"
-STATE_FILE="$STATE_DIR/daemon-state.plist"
-mkdir -p "$STATE_DIR"
-if [ ! -f "$STATE_FILE" ]; then
-    cat > "$STATE_FILE" <<'PLIST'
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-    <key>outputDeviceName</key>
-    <string>External Headphones</string>
-</dict>
-</plist>
-PLIST
-    echo "  Seeded daemon-state.plist with default device 'External Headphones'."
-    echo "  Change it by editing $STATE_FILE or via the SwiftUI app when ready."
+# Preserve existing routing/profile/volume files.
+if [ ! -f "$SUPPORT_DIR/daemon-state.plist" ]; then
+    plutil -create xml1 "$STAGE_DIR/state.plist"
+    /usr/libexec/PlistBuddy -c "Add :outputDeviceName string External Headphones" "$STAGE_DIR/state.plist"
+    mv "$STAGE_DIR/state.plist" "$SUPPORT_DIR/daemon-state.plist"
 fi
 
-# ---------------------------------------------------------------------------
-# Step 3: install and load the LaunchAgent.
-# ---------------------------------------------------------------------------
-echo "[3/3] Installing launchd agent..."
-mkdir -p "$HOME/Library/LaunchAgents"
-cp "$SRC" "$DST"
-launchctl load "$DST"
-sleep 0.5
-echo "  OK."
-echo ""
+echo "Installing HonestEQ Audio. Audio pauses briefly."
+if [ "$WAS_LOADED" -eq 1 ]; then launchctl bootout "$SERVICE"; fi
+INSTALL_STARTED=1
+if [ -d "$APP_DEST" ]; then
+    mv "$APP_DEST" "$BACKUP_DIR/HonestEQAudio.app"
+    PREVIOUS_APP_MOVED=1
+fi
+mv "$STAGE_DIR/HonestEQAudio.app" "$APP_DEST"
+NEW_APP_INSTALLED=1
+mv "$STAGE_DIR/agent.plist" "$PLIST_DEST"
+/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$APP_DEST"
+launchctl bootstrap "gui/$(id -u)" "$PLIST_DEST"
+trap - ERR
+rmdir "$STAGE_DIR"
 
-echo "==============================================================="
-echo "  HonestEQ daemon installed and running."
-echo "==============================================================="
-echo ""
-echo "  Plist:    $DST"
-echo "  Logs:     /tmp/honesteq-daemon.log"
-echo "  Manage:   launchctl {load,unload,kickstart} $DST"
-echo ""
-echo "  Tail logs:"
-echo "    tail -f /tmp/honesteq-daemon.log"
-echo ""
-echo "  Uninstall:"
-echo "    $SCRIPT_DIR/uninstall-launchd.sh"
-echo ""
+echo "Installed: $APP_DEST"
+echo "Backup: $BACKUP_DIR"
+echo "The normal HonestEQ Audio process requests microphone consent if needed."
+echo "Click Allow in the macOS dialog. There is no consent timeout."
+echo "A denied permission stops the helper without automatic retries."
+echo "After changing permission in System Settings, restart with:"
+echo "  launchctl kickstart -k $SERVICE"
+echo "Logs: /tmp/honesteq-daemon.log"
