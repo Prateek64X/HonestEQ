@@ -32,6 +32,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <fcntl.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
@@ -1726,6 +1728,34 @@ static void daemon_state_flush_at_exit(void) {
 // main
 // ---------------------------------------------------------------------------
 
+// Only one helper may run. Two copies would both read HonestEQ's audio and
+// both play it to the same output: the sound is processed twice. A second
+// copy can start outside launchd — macOS opens this bundle as an app when its
+// name is clicked in the microphone menu, and a user can start it from a
+// terminal.
+//
+// The lock is on a file and is held for the life of the process. The system
+// releases it when the process ends, also after a crash, so there is no stale
+// lock to clean up. Returns false when another copy holds it.
+static int g_instance_lock_fd = -1;
+
+static bool acquire_single_instance_lock(void) {
+    const char* home = getenv("HOME");
+    if (!home) return true;   // cannot check: do not block the only helper
+    char dir[1024], path[1100];
+    snprintf(dir, sizeof(dir), "%s/Library/Application Support/HonestEQ", home);
+    mkdir(dir, 0755);         // normally exists already
+    snprintf(path, sizeof(path), "%s/daemon.lock", dir);
+    int fd = open(path, O_CREAT | O_RDWR | O_CLOEXEC, 0644);
+    if (fd < 0) return true;
+    if (flock(fd, LOCK_EX | LOCK_NB) != 0) {
+        close(fd);
+        return false;
+    }
+    g_instance_lock_fd = fd;
+    return true;
+}
+
 int main(int argc, char** argv) {
     if (argc == 2 && strcmp(argv[1], "--speaker-fallback") == 0) {
         AudioObjectID speakers = honesteq_find_builtin_speakers();
@@ -1742,6 +1772,12 @@ int main(int argc, char** argv) {
         bool allowed = honesteq_microphone_authorized();
         fprintf(stdout, "microphone=%s\n", allowed ? "authorized" : "not-authorized");
         return allowed ? 0 : 1;
+    }
+    // Before any consent request or audio setup. Exit code 0, so launchd
+    // does not treat it as a crash and start the copy again.
+    if (!acquire_single_instance_lock()) {
+        fprintf(stderr, "[instance] Another HonestEQ helper is already running; this copy exits.\n");
+        return 0;
     }
     // No AUHAL or watchdog may run while consent is unresolved. Returning
     // success on denial deliberately disables launchd's failure restart.

@@ -4,6 +4,13 @@
 <dict>
     <key>CFBundleIdentifier</key>
     <string>com.honesteq.audio</string>
+    <!-- Same icon as the app, so macOS shows it where it lists this helper
+         (the microphone indicator, Privacy settings). The Makefile compiles
+         ../assets/HonestEQ.icon into the bundle's Resources. -->
+    <key>CFBundleIconName</key>
+    <string>HonestEQ</string>
+    <key>CFBundleIconFile</key>
+    <string>HonestEQ</string>
     <key>CFBundleName</key>
     <string>HonestEQ Audio</string>
     <key>CFBundleDisplayName</key>

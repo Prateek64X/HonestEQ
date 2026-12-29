@@ -79,7 +79,16 @@ fi
 mv "$STAGE_DIR/HonestEQAudio.app" "$APP_DEST"
 NEW_APP_INSTALLED=1
 mv "$STAGE_DIR/agent.plist" "$PLIST_DEST"
-/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$APP_DEST"
+LSREGISTER=/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
+# macOS looks the helper up by its identifier, for example to show its icon in
+# the microphone menu. Every copy with that identifier counts, so make the
+# installed one the only copy it knows: the build copy and the backup of the
+# previous install would otherwise answer, with an old icon or none.
+"$LSREGISTER" -u "$SOURCE_APP" >/dev/null 2>&1 || true
+if [ "$PREVIOUS_APP_MOVED" -eq 1 ]; then
+    "$LSREGISTER" -u "$BACKUP_DIR/HonestEQAudio.app" >/dev/null 2>&1 || true
+fi
+"$LSREGISTER" -f "$APP_DEST"
 launchctl bootstrap "gui/$(id -u)" "$PLIST_DEST"
 trap - ERR
 rmdir "$STAGE_DIR"

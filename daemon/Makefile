@@ -52,10 +52,20 @@ $(BIN): $(OBJS) build/Info.plist Makefile
 	codesign --force --sign "$(CODESIGN_IDENTITY)" --identifier com.honesteq.audio $(BIN)
 	codesign --verify --strict --all-architectures $(BIN)
 
-$(BUNDLE)/Contents/MacOS/honesteq-daemon: $(BIN) build/Info.plist
-	mkdir -p $(BUNDLE)/Contents/MacOS
+# The app's icon, compiled into the helper's bundle too. actool needs full paths.
+ICON       := $(abspath ../assets/HonestEQ.icon)
+# Only icon.json as a dependency: the image names inside contain spaces,
+# which make cannot use. After changing only an image, run "make -B".
+ICON_FILES := $(ICON)/icon.json
+
+$(BUNDLE)/Contents/MacOS/honesteq-daemon: $(BIN) build/Info.plist $(ICON_FILES)
+	mkdir -p $(BUNDLE)/Contents/MacOS $(BUNDLE)/Contents/Resources
 	cp $(BIN) $@
 	cp build/Info.plist $(BUNDLE)/Contents/Info.plist
+	xcrun actool "$(ICON)" --compile "$(abspath $(BUNDLE)/Contents/Resources)" \
+	    --app-icon HonestEQ --platform macosx --minimum-deployment-target 11.0 \
+	    --output-partial-info-plist "$(abspath build/icon-info.plist)" > /dev/null
+	test -f $(BUNDLE)/Contents/Resources/Assets.car
 	codesign --force --sign "$(CODESIGN_IDENTITY)" $(BUNDLE)
 	codesign --verify --strict --all-architectures $(BUNDLE)
 
