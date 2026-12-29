@@ -101,6 +101,16 @@ int main(void) {
     malformed_size = false;
     device_count = 0;
     assert(honesteq_find_builtin_speakers() == kAudioObjectUnknown);
+
+    const uint64_t s1 = 1000000000ull;
+    assert(honesteq_is_system_switch(10 * s1, 10 * s1 + 1));   // list then default
+    assert(honesteq_is_system_switch(10 * s1 + 1, 10 * s1));   // default then list
+    assert(honesteq_is_system_switch(10 * s1, 13 * s1));       // edge of window
+    assert(!honesteq_is_system_switch(10 * s1, 13 * s1 + 1));  // manual pick, later
+    assert(!honesteq_is_system_switch(20 * s1, 10 * s1));      // manual pick, long after plug
+    assert(!honesteq_is_system_switch(0, 10 * s1));            // no default change yet
+    assert(!honesteq_is_system_switch(10 * s1, 0));            // no plug/unplug yet
+    puts("System-switch tests passed: plug/unplug in either order detected; manual picks and missing events excluded.");
     puts("Speaker fallback tests passed: speakers selected; virtual, mic, jack, USB, offline, missing and failed-query devices excluded.");
     return 0;
 }

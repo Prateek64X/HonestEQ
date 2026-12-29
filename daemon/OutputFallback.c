@@ -66,3 +66,11 @@ AudioObjectID honesteq_find_builtin_speakers(void) {
     free(devices);
     return result;
 }
+
+bool honesteq_is_system_switch(uint64_t default_change_ns, uint64_t list_change_ns) {
+    if (default_change_ns == 0 || list_change_ns == 0) return false;
+    uint64_t gap = default_change_ns > list_change_ns
+        ? default_change_ns - list_change_ns
+        : list_change_ns - default_change_ns;
+    return gap <= HONESTEQ_SYSTEM_SWITCH_WINDOW_NS;
+}

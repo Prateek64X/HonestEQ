@@ -47,10 +47,27 @@ Rebuilding does not replace the installed executable; rerun the installer to upd
 ## Headphone unplug and live device name
 
 When the selected headphones disappear, the daemon routes to the Mac's built-in
-speakers, even if the system default remains HonestEQ. Speakers use their own
-per-device EQ setting (flat on this Mac). Reconnecting the previous headphones
-restores their route and profile during the same daemon session. Choosing a
-different physical output cancels that automatic return.
+speakers. If HonestEQ was the system output at that moment, the daemon also
+moves the macOS output selection to the speakers, because macOS never leaves a
+virtual device by itself. Speakers use their own per-device EQ setting (flat on
+this Mac). Reconnecting the previous headphones restores their route and
+profile during the same daemon session. Choosing a different physical output
+cancels that automatic return.
+
+When macOS selects a physical device by itself after a plug or unplug, and that
+device has its EQ on, the daemon selects HonestEQ again. A device that you
+select by hand stays selected. The daemon tells the two apart by timing: a
+system switch comes within 3 seconds of a device appearing or disappearing
+(`HONESTEQ_SYSTEM_SWITCH_WINDOW_NS` in `OutputFallback.h`).
+
+The app's `Settings > Auto-Switch to HonestEQ` menu item turns both automatic
+selection changes off. With the item off, the daemon changes only its internal
+destination. The daemon reads the key `autoSwitchOutput` in the defaults domain
+`com.honesteq.audio` on each plug or unplug. A missing key means on.
+
+```bash
+./build/honesteq-daemon --auto-switch-status
+```
 
 After the audio units start successfully, the daemon publishes the destination to
 `/Library/Application Support/HonestEQ/routing.plist`. The existing driver reads
@@ -58,15 +75,23 @@ it once per second and updates its display name without reloading the driver.
 During a transition or if no destination is available, it shows plain `HonestEQ`
 rather than claiming to route to a disconnected device.
 
-This changes HonestEQ's internal destination, not macOS's default output choice.
-Keep HonestEQ selected as system output to hear the processed stream. The app's
-placeholder Devices sidebar is not changed by this daemon fix.
+A plug or unplug is the only case where the daemon changes macOS's default
+output choice. At startup it changes only HonestEQ's internal destination. The app's placeholder Devices sidebar is not
+changed by this daemon fix.
 
 Read-only speaker discovery, without microphone consent or audio setup:
 
 ```bash
 ./build/honesteq-daemon --speaker-fallback
 ```
+
+## Filter types
+
+The daemon applies each band of a profile as a peaking filter (`PK`). A profile
+file can name a different type (`LS`, `HS`, `LP`, and more). The app keeps that
+type in the file, but the daemon uses only the frequency, the gain, and Q. The
+editor shows and draws each band as a peak, and thus the sound agrees with the
+screen. `make test` contains a check of this behavior.
 
 ## Signing across updates
 

@@ -33,6 +33,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 #include <IOKit/pwr_mgt/IOPMLib.h>
 #include <IOKit/IOMessage.h>
@@ -53,6 +54,12 @@ static const char* gOutputDeviceName = NULL;
 // Remember only a device we automatically left because it disappeared.
 // A different explicit output selection cancels this reconnect preference.
 static char g_reconnect_device_name[256];
+// When macOS's default output last changed to a physical device, and when the
+// device list last gained or lost a device. Together they tell a plug/unplug
+// (system switch) from a manual pick. Main queue only.
+static uint64_t g_default_change_ns;
+static uint64_t g_list_change_ns;
+static UInt32   g_device_count;
 
 // The DSP engine. Instantiated at startup; live-swapped on SIGHUP
 // (hot-reload of the active profile) and rebuilt on sample-rate changes.
@@ -263,6 +270,9 @@ static void      reload_active_profile(void);
 // applies the profile mapped to the current output device (or a flat
 // bypass profile if the device is unmapped/disabled).
 static void      apply_profile_for_device(const char* device_name);
+// True when DeviceProfiles.plist has EQ switched on, with a real profile,
+// for this device.
+static bool      device_eq_enabled(const char* device_name);
 // Writes routing.plist so the HAL driver can update its own device name
 // to reflect the current routing target ("HonestEQ (External Headphones)").
 static void      write_routing_plist(const char* target_name);
@@ -379,6 +389,22 @@ static AudioObjectID get_default_output_device(void) {
     return id;
 }
 
+// Change macOS's default output device (what the Sound menu shows as
+// selected). Any user process may do this; no entitlement or consent prompt.
+static void set_default_output_device(AudioObjectID id) {
+    AudioObjectPropertyAddress addr = {
+        kAudioHardwarePropertyDefaultOutputDevice,
+        kAudioObjectPropertyScopeGlobal,
+        kAudioObjectPropertyElementMain,
+    };
+    OSStatus s = AudioObjectSetPropertyData(kAudioObjectSystemObject, &addr,
+                                            0, NULL, sizeof(id), &id);
+    if (s != noErr) {
+        fprintf(stderr, "[default] could not set system output to id=%u (status=%d).\n",
+                id, (int)s);
+    }
+}
+
 // True if the given AudioObjectID is our own HonestEQ virtual device.
 // Used to distinguish "user just picked HonestEQ" (keep current routing
 // target) from "user picked a physical device" (adopt it as new target).
@@ -407,6 +433,36 @@ static bool is_honesteq_device(AudioObjectID id) {
         gHonestEQ_ID = id;
     }
     return match;
+}
+
+// The app's Settings > Auto-Switch to HonestEQ item. The app writes the key to the
+// com.honesteq.audio defaults domain; a missing key means on. Read fresh on
+// each plug/unplug, so a change needs no signal and no restart. From a shell:
+//   defaults write com.honesteq.audio autoSwitchOutput -bool false
+static bool auto_switch_output_enabled(void) {
+    CFStringRef domain = CFSTR("com.honesteq.audio");
+    CFPreferencesAppSynchronize(domain);
+    Boolean exists = false;
+    Boolean on = CFPreferencesGetAppBooleanValue(CFSTR("autoSwitchOutput"), domain, &exists);
+    return !exists || on;
+}
+
+// After a plug or unplug, macOS selects a physical device by itself. If that
+// device has its EQ on, select HonestEQ again so the EQ stays in the path.
+// A manual pick has no device-list change near it, so it is left alone.
+static void reselect_honesteq_after_system_switch(void) {
+    if (!honesteq_is_system_switch(g_default_change_ns, g_list_change_ns)) return;
+    AudioObjectID current = get_default_output_device();
+    char name[256] = {0};
+    if (current == kAudioObjectUnknown || is_honesteq_device(current) ||
+        !device_id_to_name(current, name, sizeof(name)) ||
+        !device_eq_enabled(name) || !auto_switch_output_enabled()) return;
+    AudioObjectID honesteq = find_device_by_uid(kHonestEQ_UID);
+    if (honesteq == kAudioObjectUnknown) return;
+    g_default_change_ns = 0;   // one reselect per system switch
+    fprintf(stderr, "[default] system selected '%s' (EQ on) — selecting HonestEQ again.\n",
+            name);
+    set_default_output_device(honesteq);
 }
 
 
@@ -871,6 +927,17 @@ static void setup_power_notifications(void) {
 //   3. No audio flowing    → device present, ring's write_frame counter isn't
 //                            advancing. Handled by watchdog (D), not here.
 // ---------------------------------------------------------------------------
+static UInt32 audio_device_count(void) {
+    AudioObjectPropertyAddress addr = {
+        kAudioHardwarePropertyDevices,
+        kAudioObjectPropertyScopeGlobal,
+        kAudioObjectPropertyElementMain,
+    };
+    UInt32 size = 0;
+    AudioObjectGetPropertyDataSize(kAudioObjectSystemObject, &addr, 0, NULL, &size);
+    return size / sizeof(AudioObjectID);
+}
+
 static bool device_still_present(AudioObjectID id) {
     if (id == kAudioObjectUnknown) return false;
     AudioObjectPropertyAddress addr = {
@@ -964,6 +1031,19 @@ static void reconcile_output_devices(void) {
                              "%s", gOutputDeviceName);
                 }
                 adopt_output_device(fallback, fallback_name, "routing target fallback");
+                // macOS only leaves a default device that disappears, and
+                // HonestEQ never does. Move the selection off it ourselves so
+                // the Sound menu shows the device that is really playing —
+                // unless the fallback has its own EQ on, which needs HonestEQ
+                // to stay selected. The resulting default-output callback is
+                // a no-op: the fallback is already the routing target.
+                if (is_honesteq_device(get_default_output_device()) &&
+                    !device_eq_enabled(fallback_name) &&
+                    auto_switch_output_enabled()) {
+                    fprintf(stderr, "[default] moving system output from HonestEQ to '%s'.\n",
+                            fallback_name);
+                    set_default_output_device(fallback);
+                }
                 return;
             }
         }
@@ -996,11 +1076,22 @@ static OSStatus device_list_changed(AudioObjectID id, UInt32 n,
                                     const AudioObjectPropertyAddress addrs[],
                                     void* user) {
     (void)id; (void)n; (void)addrs; (void)user;
-    dispatch_async(dispatch_get_main_queue(), ^{ reconcile_output_devices(); });
+    dispatch_async(dispatch_get_main_queue(), ^{
+        // Only a device that appears or disappears counts as a plug/unplug.
+        UInt32 count = audio_device_count();
+        if (count != g_device_count) {
+            g_device_count = count;
+            g_list_change_ns = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+        }
+        reconcile_output_devices();
+        // Covers the order "default changed first, device list second".
+        reselect_honesteq_after_system_switch();
+    });
     return noErr;
 }
 
 static void setup_device_availability_listener(void) {
+    g_device_count = audio_device_count();
     AudioObjectPropertyAddress addr = {
         kAudioHardwarePropertyDevices,
         kAudioObjectPropertyScopeGlobal,
@@ -1058,6 +1149,12 @@ static void reconcile_default_output(void) {
                 new_default);
         return;
     }
+
+    // Select HonestEQ first when this was a plug/unplug onto a device with
+    // EQ on, so the bare device plays for as short a time as possible. The
+    // device still becomes the routing target below.
+    g_default_change_ns = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+    reselect_honesteq_after_system_switch();
 
     if (strcmp(new_name, g_resolved_device_name) == 0) {
         // No-op: same as current target (rare, but property listeners can fire
@@ -1376,6 +1473,12 @@ static bool load_named_profile_into_active(const char* profile_name) {
 //
 // After writing active_profile.txt, calls reload_active_profile() to
 // atomically hot-swap the biquad chain — no audio interruption.
+static bool device_eq_enabled(const char* device_name) {
+    DeviceProfileEntry e = lookup_device_profile(device_name);
+    return e.found && e.enabled && e.profile_name[0] != '\0'
+        && strcmp(e.profile_name, "flat") != 0;
+}
+
 // Track the last device we auto-applied a profile for, so multiple listener
 // fires for the same physical connection don't rewrite active_profile.txt
 // on every event (BT reconnects, name property re-notifications, etc.).
@@ -1394,9 +1497,9 @@ static void apply_profile_for_device(const char* device_name) {
     // otherwise EQ turns internally off (flat passthrough — biquad chain
     // runs but each 0-gain peaking filter is an identity operation).
     //
-    // macOS's default output stays HonestEQ in both modes. We only ever
-    // change HonestEQ's internal routing target (which physical device it
-    // pipes to). Never touch the user's system-level default choice.
+    // This function only changes what HonestEQ does with the audio. The
+    // macOS default output is handled separately, and only after a plug or
+    // unplug: see reselect_honesteq_after_system_switch().
     //
     // Profiles are single-unit files in Profiles/<name>.txt. Multiple
     // devices can reference the same file — DeviceProfiles.plist just
@@ -1630,6 +1733,10 @@ int main(int argc, char** argv) {
         if (!device_id_to_name(speakers, name, sizeof(name))) return 1;
         printf("speaker-fallback=%s (id=%u)\n", name, speakers);
         return 0; // Read-only diagnostics: no consent request or audio setup.
+    }
+    if (argc == 2 && strcmp(argv[1], "--auto-switch-status") == 0) {
+        printf("auto-switch-output=%s\n", auto_switch_output_enabled() ? "on" : "off");
+        return 0;
     }
     if (argc == 2 && strcmp(argv[1], "--permission-status") == 0) {
         bool allowed = honesteq_microphone_authorized();
