@@ -127,12 +127,12 @@ Apple doesn't provide a native rotary knob (`Slider` is the closest). Every "kno
 - Out-of-range values clamp to the control's declared range with a brief visual acknowledgement
 
 **Pre-Amp**
-- **Control**: horizontal `Slider(value: $preampDb, in: -30...30, step: 0.1)` — matches Peace EQ's range (±30 dB standard). Enough negative headroom for heavy multi-band cuts, enough positive gain for niche corrective use.
-- **Value label** below slider: `TextField` bound to the same value, formatted as `"±X.X dB"`. **Click the label → cursor enters, user types a new value (e.g. `-15.5`, `+3`, `0`), presses Return → applied.** Escape cancels the edit. This is the primary path for precise values — the slider is for coarse dragging.
+- **Control**: horizontal slider, -12 to +12 dB in 0.1 dB steps. It takes the row's spare width. Past that range the slider rests at its end.
+- **Value box** right of the slider, -60 to +60 dB, orange above +12 dB: `TextField` bound to the same value, formatted as `"±X.X dB"`. **Click the label → cursor enters, user types a new value (e.g. `-15.5`, `+3`, `0`), presses Return → applied.** Escape cancels the edit. This is the primary path for precise values — the slider is for coarse dragging.
 - **Reset**: double-click on slider or on the value label resets to 0.0 dB.
 - **Keyboard on slider**: ← / → for ±0.1 dB, ⇧← / ⇧→ for ±1.0 dB
 - **Keyboard on text field**: Return to apply, Escape to cancel, ↑↓ arrow keys for ±0.1 dB while editing
-- **Out-of-range typed values**: clamped to ±30 (with a subtle "clamped" indicator: label briefly flashes yellow, or a `.help()` tooltip explains the limit).
+- **Out-of-range typed values**: clamped to ±60 (with a subtle "clamped" indicator: label briefly flashes yellow, or a `.help()` tooltip explains the limit).
 
 **Dry/Wet** ("EQ Intensity")
 - **Control**: horizontal `Slider(value: $wetPercent, in: 0...100, step: 1)`

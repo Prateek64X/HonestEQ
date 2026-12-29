@@ -11,7 +11,7 @@ import SwiftUI
 @MainActor
 final class AppState: ObservableObject {
     // MARK: Top controls
-    @Published var preampDb: Double = 0.0 {      // -30...+30
+    @Published var preampDb: Double = 0.0 {      // -60...+60
         didSet { updateDraftChanged() }
     }
     @Published var wetPercent: Double = 100.0    // 0...100
@@ -147,8 +147,7 @@ final class AppState: ObservableObject {
     ///   off     — switch off; flat on every device
     enum EqStatus {
         case on, standby, off
-        /// The one name of each state, used by the label under the EQ switch
-        /// and by the View menu.
+        /// The one name of each state, used by the View menu.
         var label: String {
             switch self {
             case .on:      return "On"
@@ -163,14 +162,14 @@ final class AppState: ObservableObject {
     }
 
     /// Why the shown profile is not being applied, or nil when it is.
-    /// Tooltip of the status label in TopControlsView and of the dot in
-    /// ProfileSection.
+    /// Tooltip of the EQ switch in TopControlsView and of the standby note
+    /// in ProfileSection.
     var eqOffReason: String? {
         switch eqStatus {
         case .on:      return nil
-        case .off:     return "EQ is off. The EQ switch is turned off."
-        case .standby: return "Standby. No applicable device is active "
-                            + "(current output: \(currentOutputDevice))."
+        case .off:     return "EQ is OFF"
+        case .standby: return "Standby: No applicable device is active "
+                            + "(current output: \(currentOutputDevice))"
         }
     }
 
