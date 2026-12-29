@@ -55,7 +55,7 @@ struct HonestEQApp: App {
             CommandMenu("Settings") {
                 // After a plug or unplug: select HonestEQ if the new device
                 // has its EQ on, otherwise select the device itself.
-                Toggle("Auto-Switch to HonestEQ", isOn: $autoSwitchOutput)
+                Toggle("Auto-Switch Output to HonestEQ", isOn: $autoSwitchOutput)
                     .help("When a device is plugged in, select HonestEQ if that device has EQ on. When it is unplugged, go back to the speakers.")
             }
         }

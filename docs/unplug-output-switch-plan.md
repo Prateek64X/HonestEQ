@@ -117,7 +117,7 @@ If macOS selects a slow device (for example Bluetooth) later than 3 seconds, inc
 
 ## Part 3: one setting for the two automatic changes
 
-The app has a `Settings` menu in the menu bar with one item: `Auto-Switch to HonestEQ`.
+The app has a `Settings` menu in the menu bar with one item: `Auto-Switch Output to HonestEQ`.
 The item is on by default.
 
 Part 1 and part 2 are one rule with two directions.
@@ -125,7 +125,7 @@ After a plug or unplug, the daemon selects `HonestEQ` if the new device has its 
 If the new device has its EQ off, the daemon selects the device.
 Thus one setting controls the two directions.
 
-| `Auto-Switch to HonestEQ` | Result |
+| `Auto-Switch Output to HonestEQ` | Result |
 |---|---|
 | On | Part 1 and part 2 apply. |
 | Off | The daemon does not change the macOS output selection. It continues to change its internal routing target. |
@@ -138,7 +138,7 @@ Thus one setting controls the two directions.
 
 | File / function | Change |
 |---|---|
-| `app/Sources/HonestEQ/HonestEQApp.swift` | Adds the `Settings` menu and the `Auto-Switch to HonestEQ` item. |
+| `app/Sources/HonestEQ/HonestEQApp.swift` | Adds the `Settings` menu and the `Auto-Switch Output to HonestEQ` item. |
 | `daemon/main.c`: `auto_switch_output_enabled()` | New function. It reads the key. The two automatic changes call it. |
 | `daemon/main.c`: `main()` | Adds the read-only `--auto-switch-status` option. |
 

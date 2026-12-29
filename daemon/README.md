@@ -60,7 +60,7 @@ select by hand stays selected. The daemon tells the two apart by timing: a
 system switch comes within 3 seconds of a device appearing or disappearing
 (`HONESTEQ_SYSTEM_SWITCH_WINDOW_NS` in `OutputFallback.h`).
 
-The app's `Settings > Auto-Switch to HonestEQ` menu item turns both automatic
+The app's `Settings > Auto-Switch Output to HonestEQ` menu item turns both automatic
 selection changes off. With the item off, the daemon changes only its internal
 destination. The daemon reads the key `autoSwitchOutput` in the defaults domain
 `com.honesteq.audio` on each plug or unplug. A missing key means on.

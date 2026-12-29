@@ -437,7 +437,7 @@ static bool is_honesteq_device(AudioObjectID id) {
     return match;
 }
 
-// The app's Settings > Auto-Switch to HonestEQ item. The app writes the key to the
+// The app's Settings > Auto-Switch Output to HonestEQ item. The app writes the key to the
 // com.honesteq.audio defaults domain; a missing key means on. Read fresh on
 // each plug/unplug, so a change needs no signal and no restart. From a shell:
 //   defaults write com.honesteq.audio autoSwitchOutput -bool false

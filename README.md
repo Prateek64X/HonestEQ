@@ -97,7 +97,7 @@ open app/build/HonestEQ.app
 2. To add a profile, click **Import** in the app and select a file from `profiles/`, for example `sony_ch720n_neutral_sennheiser.txt`. You can also paste a profile, or move the sliders and click **New**.
 3. To hear the sound without EQ, select your real device (External Headphones, MacBook Speakers) in the same Sound menu.
 
-When you connect headphones that have EQ on, HonestEQ selects itself as the output. You can turn this off in the menu bar: **Settings → Auto-Switch to HonestEQ**.
+When you connect headphones that have EQ on, HonestEQ selects itself as the output. You can turn this off in the menu bar: **Settings → Auto-Switch Output to HonestEQ**.
 
 ---
 
