@@ -7,6 +7,21 @@ struct ProfileSection: View {
     @EnvironmentObject var state: AppState
     /// The right-side Devices panel; a device icon opens it.
     @Binding var showSidebar: Bool
+    /// Told to MainWindow, which sizes this panel.
+    @Binding var heights: PanelHeights
+
+    /// The panel's height without the profile list, and the list's own.
+    @State private var headHeight: CGFloat = 0
+    @State private var listHeight: CGFloat = 0
+
+    private var measuredHeights: PanelHeights {
+        if state.savedProfiles.isEmpty {
+            return PanelHeights(minimum: headHeight, content: headHeight)
+        }
+        // At least about three profiles stay visible; the rest scroll.
+        return PanelHeights(minimum: headHeight + 2 + min(listHeight, 54),
+                            content: headHeight + 2 + listHeight)
+    }
 
     // Tooltips of the action buttons: what the button does when enabled, why
     // it cannot be pressed when disabled. Kept short.
@@ -101,7 +116,67 @@ struct ProfileSection: View {
         applicableDevices.map(\.name).joined(separator: "\n")
     }
 
+    /// Why nothing is heard on standby: the current output has EQ off.
+    private var standbyNote: some View {
+        HStack(spacing: 6) {
+            Circle()
+                .fill(.orange)
+                .frame(width: 8, height: 8)
+            Text("Not on \(state.currentOutputDevice)")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .truncationMode(.tail)
+        }
+        .help(state.eqOffReason ?? "")
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(state.eqOffReason ?? "")
+    }
+
     var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            head
+                .fixedSize(horizontal: false, vertical: true)
+                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { headHeight = $0 }
+            if !state.savedProfiles.isEmpty {
+                ScrollView(.vertical) {
+                    savedProfileList
+                        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { listHeight = $0 }
+                }
+                .scrollBounceBehavior(.basedOnSize)
+            }
+        }
+        .onChange(of: measuredHeights, initial: true) { _, new in heights = new }
+    }
+
+    private var savedProfileList: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            ForEach(state.savedProfiles, id: \.self) { name in
+                Button {
+                    state.loadProfile(named: name)
+                } label: {
+                    HStack(spacing: 6) {
+                        if name == state.activeProfileName {
+                            Image(systemName: "checkmark")
+                                .font(.caption)
+                                .foregroundStyle(.tint)
+                        } else {
+                            Text("  ")
+                        }
+                        Text(state.title(of: name))
+                            .font(.callout)
+                    }
+                }
+                .buttonStyle(.plain)
+                .contentShape(Rectangle())
+            }
+        }
+        .padding(.leading, 4)
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    /// Everything above the profile list.
+    private var head: some View {
         VStack(alignment: .leading, spacing: 8) {
             // Two rows sharing columns: section labels on top, their controls
             // below. The devices column only exists when devices are known.
@@ -116,20 +191,17 @@ struct ProfileSection: View {
                         .foregroundStyle(.secondary)
                         .help(devicesTooltip)
                 }
-                Color.clear.gridCellUnsizedAxes([.horizontal, .vertical])
+                // With no icons, the standby note still needs its label.
+                if applicableDevices.isEmpty && state.eqStatus == .standby {
+                    Text("APPLICABLE DEVICES")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else {
+                    Color.clear.gridCellUnsizedAxes([.horizontal, .vertical])
+                }
               }
               GridRow {
                 HStack(spacing: 6) {
-                // Dot = the profile shown is not being applied right now:
-                // orange for standby, red when the EQ switch is off. Hover for
-                // the reason. Outside the Menu so it gets a tooltip.
-                if let reason = state.eqOffReason {
-                    Circle()
-                        .fill(state.eqStatus == .standby ? Color.orange : Color.red)
-                        .frame(width: 8, height: 8)
-                        .help(reason)
-                        .accessibilityLabel(reason)
-                }
                 // Star: filled = the selected profile is the default of the
                 // device playing now. Unfilled = it is only being listened to;
                 // click to make it that device's default.
@@ -189,6 +261,11 @@ struct ProfileSection: View {
                 }
 
                 HStack(spacing: 12) {
+                // In the free space after the icons, so nothing moves when it
+                // appears. Gets the free width before the Spacer does.
+                if state.eqStatus == .standby {
+                    standbyNote.layoutPriority(1)
+                }
                 Spacer()
 
                 // Icon-only action buttons with tooltips on hover. Every SF
@@ -287,31 +364,10 @@ struct ProfileSection: View {
             }
 
             if !state.savedProfiles.isEmpty {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Saved profiles:")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    ForEach(state.savedProfiles, id: \.self) { name in
-                        Button {
-                            state.loadProfile(named: name)
-                        } label: {
-                            HStack(spacing: 6) {
-                                if name == state.activeProfileName {
-                                    Image(systemName: "checkmark")
-                                        .font(.caption)
-                                        .foregroundStyle(.tint)
-                                } else {
-                                    Text("  ")
-                                }
-                                Text(state.title(of: name))
-                                    .font(.callout)
-                            }
-                        }
-                        .buttonStyle(.plain)
-                        .contentShape(Rectangle())
-                    }
-                }
-                .padding(.leading, 4)
+                Text("Saved profiles:")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .padding(.leading, 4)
             }
         }
     }

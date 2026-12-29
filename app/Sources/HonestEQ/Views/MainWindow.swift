@@ -7,6 +7,20 @@ struct MainWindow: View {
     @EnvironmentObject var state: AppState
     @State private var showSidebar = false   // v1 defaults collapsed; toggle via toolbar
 
+    /// Bottom panel height the user dragged to. 0 = as tall as its content.
+    @AppStorage("bottomPanelHeight") private var chosenPanelHeight = 0.0
+    /// Height during a drag, nil otherwise.
+    @State private var dragPanelHeight: CGFloat? = nil
+    @State private var panelHeights = PanelHeights()
+    /// Height the panel has on screen. Less than chosen in a short window,
+    /// more in a tall one.
+    @State private var shownPanelHeight: CGFloat = 0
+
+    private var wantedPanelHeight: CGFloat {
+        dragPanelHeight
+            ?? (chosenPanelHeight > 0 ? CGFloat(chosenPanelHeight) : panelHeights.content)
+    }
+
     var body: some View {
         HSplitView {
             mainContent
@@ -35,12 +49,18 @@ struct MainWindow: View {
         VStack(spacing: 12) {
             TopControlsView()
             Divider()
-            BandEditorView()
-            Divider()
-            ProfileSection(showSidebar: $showSidebar)
+            BottomPanelSplit(wantedPanelHeight: wantedPanelHeight, spacing: 12) {
+                BandEditorView()
+                PanelDivider(shownHeight: shownPanelHeight,
+                             dragHeight: $dragPanelHeight,
+                             chosenHeight: $chosenPanelHeight)
+                ProfileSection(showSidebar: $showSidebar, heights: $panelHeights)
+                    .frame(minHeight: panelHeights.minimum, maxHeight: .infinity, alignment: .top)
+                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { shownPanelHeight = $0 }
+            }
         }
-        // Zero top padding — Pre-Amp label sits right under the titlebar.
-        // Side and bottom padding stay comfortable at 16 pt.
-        .padding(EdgeInsets(top: 0, leading: 16, bottom: 16, trailing: 16))
+        // 12 pt on top matches the stack spacing, so the controls row has
+        // equal space above and below. Sides and bottom are 16 pt.
+        .padding(EdgeInsets(top: 12, leading: 16, bottom: 16, trailing: 16))
     }
 }
