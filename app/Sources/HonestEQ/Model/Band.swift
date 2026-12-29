@@ -50,3 +50,12 @@ struct Band: Identifiable, Hashable {
         self.enabled = enabled
     }
 }
+
+extension FilterType {
+    /// From a filter type code in a profile file ("PK", "LSC", …). The codes
+    /// are listed in ProfileKeys.typeCodes. nil for a type HonestEQ does not have.
+    init?(apoCode code: String) {
+        guard let type = ProfileKeys.typeCodes[code.lowercased()] else { return nil }
+        self = type
+    }
+}

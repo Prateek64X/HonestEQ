@@ -24,15 +24,6 @@ struct BandEditorView: View {
             Spacer()
 
             Button {
-                state.bands.append(Band())
-            } label: {
-                Image(systemName: "plus")
-                    .frame(width: 14, height: 14)
-            }
-            .accessibilityLabel("Add band")
-            .help("Add a new band")
-
-            Button {
                 if !state.bands.isEmpty { state.bands.removeLast() }
             } label: {
                 Image(systemName: "minus")
@@ -40,6 +31,15 @@ struct BandEditorView: View {
             }
             .accessibilityLabel("Remove band")
             .help("Remove the last band")
+
+            Button {
+                state.bands.append(Band())
+            } label: {
+                Image(systemName: "plus")
+                    .frame(width: 14, height: 14)
+            }
+            .accessibilityLabel("Add band")
+            .help("Add a new band")
 
             HStack(spacing: 4) {
                 Text("Bands:")
@@ -94,6 +94,10 @@ struct BandEditorView: View {
                 }
                 .padding(.bottom, 8)
                 .padding(.trailing, 4)
+                // Pin to the top. Otherwise the hosting view centres this
+                // content in the leftover height and every row sits lower
+                // than its label in labelColumn.
+                .frame(maxHeight: .infinity, alignment: .top)
             }
             .frame(maxWidth: .infinity)
             .frame(height: BandColumn.cellHeight * 3
@@ -109,47 +113,49 @@ struct BandEditorView: View {
     private var labelColumn: some View {
         VStack(spacing: 4) {
             // Aligns with frequency input row.
-            Text("Frequency (Hz)")
+            // Short form: "Frequency (Hz)" does not fit the 72 pt column.
+            Text("Freq (Hz)")
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .frame(height: BandColumn.cellHeight, alignment: .center)
+                .help("Frequency (Hz)")
 
             // dB scale beside the sliders — matches the tick marks the
             // NSSliders render on their leading edge.
             dbScale
                 .frame(height: BandColumn.sliderHeight)
 
-            // Aligns with dB row.
+            // Aligns with dB row. Right-aligned, with the same inset as the
+            // +12 … −12 scale above, so the labels form one column.
             Text("dB")
                 .font(.caption)
                 .foregroundStyle(.secondary)
-                .frame(height: BandColumn.cellHeight, alignment: .center)
+                .frame(maxWidth: .infinity, alignment: .trailing)
+                .frame(height: BandColumn.cellHeight)
+                .padding(.trailing, 4)
 
-            // Aligns with Q row.
+            // Aligns with Q row. Right-aligned like dB.
             Text("Q")
                 .font(.caption)
                 .foregroundStyle(.secondary)
-                .frame(height: BandColumn.cellHeight, alignment: .center)
+                .frame(maxWidth: .infinity, alignment: .trailing)
+                .frame(height: BandColumn.cellHeight)
+                .padding(.trailing, 4)
         }
         .frame(width: 72)
     }
 
     private var dbScale: some View {
-        // Asymmetric top/bottom padding — matches NSSlider's actual thumb
-        // extremes on macOS 14 (slightly more padding on top). See DBGrid.
-        VStack(alignment: .trailing, spacing: 0) {
-            scaleLabel("+12")
-            Spacer()
-            scaleLabel("+6")
-            Spacer()
-            scaleLabel("0", emphasized: true)
-            Spacer()
-            scaleLabel("−6")
-            Spacer()
-            scaleLabel("−12")
+        // Each label is centred on the y of its grid line, from the same
+        // function DBGrid draws the lines with.
+        GeometryReader { geo in
+            ForEach([12, 6, 0, -6, -12], id: \.self) { dB in
+                scaleLabel(dB > 0 ? "+\(dB)" : dB < 0 ? "−\(-dB)" : "0", emphasized: dB == 0)
+                    .frame(width: geo.size.width, alignment: .trailing)
+                    .position(x: geo.size.width / 2,
+                              y: DBGrid.y(forDb: dB, height: geo.size.height))
+            }
         }
-        .padding(.top, 12)
-        .padding(.bottom, 8)
         .padding(.trailing, 4)
     }
 

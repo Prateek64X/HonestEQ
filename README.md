@@ -29,60 +29,86 @@ Real-world performance on the test rig:
 
 ## Tested on
 
-- **MacBook Air M5** (2026)
-- **macOS Tahoe 26.5.1 (25F80)**
+- **HonestEQ 0.5.0**
+- **MacBook Air M5, 15-inch** (2026), 24 GB memory, 512 GB storage
+- **macOS 27.3 (26C62)**. Earliest tested version is macOS Tahoe 26.5.1 (25F80).
+- Built with **Xcode 27.3 (27C47)**: Swift 6.4.4, Apple clang 21.0.0
 - **Sony WH-CH720N** headphones, 3.5 mm wired
 - Verified end-to-end at **44.1 / 48 / 88.2 / 96 kHz**
 - Supports **16 / 24 / 32-bit PCM + 32-bit float**, **mono / stereo**
 
-Should work on any Apple Silicon Mac running macOS 11 (Big Sur) or later. Intel Macs are also built (fat binary) but untested.
+Should work on any Apple Silicon Mac running macOS 14 (Sonoma) or later. The daemon and the driver are also built for Intel (fat binary), but Intel is untested.
 
 ---
 
-## Quick start
+## Setup
 
-Fresh clone to hearing music in 5 commands:
+### 1. Install the build tools
+
+Do this step only if the Xcode Command Line Tools are not installed.
+
+```bash
+xcode-select --install
+```
+
+HonestEQ needs macOS 14 (Sonoma) or later. It needs no Apple Developer account, no App Store, and no Homebrew.
+
+### 2. Install the driver, the daemon, and the app
+
+Get the code, and go into the `HonestEQ` folder:
 
 ```bash
 git clone https://github.com/Prateek64X/HonestEQ.git
 cd HonestEQ
-
-# 1. Build & install the driver (asks for sudo once; safe — no reboot needed)
-(cd driver && make && ./scripts/install.sh)
-
-# 2. Copy a profile into place (or write your own — see "EQ Profiles" below)
-mkdir -p ~/Library/Application\ Support/HonestEQ
-cp profiles/sony_ch720n_neutral_sennheiser.txt \
-   ~/Library/Application\ Support/HonestEQ/active_profile.txt
-
-# 3. Build the daemon
-(cd daemon && make)
-
-# 4. Install and start the signed audio helper (click Allow for HonestEQ Audio)
-./daemon/scripts/install-launchd.sh
 ```
 
-Then in **System Settings → Sound → Output**, select **"HonestEQ"**. Any app's audio now flows through your EQ.
+**Run each command below from this `HonestEQ` folder**, the top folder of the repository. If a command says `cd: no such file or directory`, you are in a different folder. Go back to the `HonestEQ` folder and run the command again.
 
-To hear raw audio again: pick your real device (External Headphones, MacBook Speakers) in the same menu.
+Install the driver. This command asks for your password one time. The sound stops for one second.
+
+```bash
+(cd driver && make && ./scripts/install.sh)
+```
+
+Install the daemon. When macOS shows a microphone dialog for "HonestEQ Audio", click **Allow**. The daemon reads only the sound of the HonestEQ device, not your microphone.
+
+```bash
+(cd daemon && make && ./scripts/install-launchd.sh)
+```
+
+Build the app:
+
+```bash
+(cd app && ./build.sh)
+```
+
+### 3. Run
+
+From the `HonestEQ` folder:
+
+```bash
+open app/build/HonestEQ.app
+```
+
+1. In **System Settings → Sound → Output**, select **HonestEQ**. The sound of each app now goes through the EQ.
+2. To add a profile, click **Import** in the app and select a file from `profiles/`, for example `sony_ch720n_neutral_sennheiser.txt`. You can also paste a profile, or move the sliders and click **New**.
+3. To hear the sound without EQ, select your real device (External Headphones, MacBook Speakers) in the same Sound menu.
+
+When you connect headphones that have EQ on, HonestEQ selects itself as the output. You can turn this off in the menu bar: **Settings → Auto-Switch to HonestEQ**.
 
 ---
 
-## Requirements
+## Build details
 
-- macOS 11.0+ (Apple Silicon or Intel)
-- **Xcode Command Line Tools** — install with:
-  ```bash
-  xcode-select --install
-  ```
+The Setup section builds all parts. This section gives the details of each part.
 
-Nothing else. No paid Apple Developer account, no App Store, no Homebrew dependencies.
+### App
 
----
-
-## Build
-
-Three independent things you can build:
+```bash
+cd app
+./build.sh          # produces build/HonestEQ.app
+swift test --build-system native   # runs the app tests
+```
 
 ### Driver (the HAL plug-in)
 
@@ -112,7 +138,7 @@ requires a stable certificate identity. See [daemon signing and permissions](dae
 
 ```bash
 cd dsp
-make test           # runs 9 correctness tests (should all pass)
+make test           # runs the correctness tests (should all pass)
 make tool           # builds honesteq-render CLI
 ```
 
@@ -135,8 +161,7 @@ tail -50 /tmp/honesteq-daemon.log
 ```
 
 Choose the real output device in macOS Sound Settings, then select HonestEQ.
-The helper adopts the physical target and restores it on startup. The app's
-Devices sidebar is still a placeholder. Do not run a second copy of `build/honesteq-daemon` while
+The helper adopts the physical target and restores it on startup. Do not run a second copy of `build/honesteq-daemon` while
 the LaunchAgent is loaded; a terminal launch can have different privacy attribution.
 
 Startup log tells you what's happening:
@@ -304,6 +329,14 @@ Missing:
 - Signed + notarized installer
 
 ---
+
+## Version
+
+The file `VERSION` at the top of the repository holds the version of HonestEQ. It is the only place where the number is written.
+
+- The build of the app, the daemon, and the driver writes this number into the `Info.plist` of each bundle. macOS shows it from there.
+- The app reads the number from its bundle. It writes the number into each profile that it saves (`HonestEQ version: ...`).
+- To make a release, change the number in `VERSION`, build, and make a git tag with the same number: `git tag v0.5.0`.
 
 ## License
 

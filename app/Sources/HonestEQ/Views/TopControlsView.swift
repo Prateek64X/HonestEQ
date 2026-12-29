@@ -59,10 +59,18 @@ struct TopControlsView: View {
                 .toggleStyle(.switch)
                 .labelsHidden()
 
-            Text(state.isEqActive ? "On" : "Off")
-                .font(.caption)
-                .foregroundStyle(state.isEqActive ? .green : .secondary)
-                .frame(minWidth: 40)
+            // The switch shows the user's choice; this label shows what is
+            // really happening. "Standby" = on, but not applied right now.
+            Group {
+                switch state.eqStatus {
+                case .on:      Text(state.eqStatus.label).foregroundStyle(.green)
+                case .standby: Text(state.eqStatus.label).foregroundStyle(.orange)
+                case .off:     Text(state.eqStatus.label).foregroundStyle(.secondary)
+                }
+            }
+            .font(.caption)
+            .frame(minWidth: 48)
+            .help(state.eqOffReason ?? "EQ is on.")
         }
     }
 }

@@ -67,6 +67,13 @@ extern "C" int eq_bridge_load_profile(EqBridge* eq, const char* path) {
         eq_bridge_apply_intensity(eq);   // clears the chain
         return 1;
     }
+    // Every band is applied as a peaking filter, whatever type the file
+    // names (LS, HS, LP, ...). The HonestEQ editor shows and edits frequency,
+    // gain and Q only, and draws every band as a peak, so this keeps the sound
+    // the same as the screen. The type stays in the profile file: the app
+    // reads and writes it unchanged, so real shelves can be switched on here
+    // later without touching any saved profile.
+    for (auto& band : profile.bands) band.type = honesteq::BiquadType::PeakingEQ;
     eq->orig_bands     = profile.bands;
     eq->orig_preamp_db = profile.preampDb;
     eq->has_profile    = !profile.bands.empty();

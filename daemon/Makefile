@@ -10,11 +10,16 @@ CFLAGS   := $(COMMON)
 CXXFLAGS := $(COMMON) -std=c++17 -I../dsp/include
 LDFLAGS  := -framework CoreAudio -framework AudioUnit -framework AudioToolbox \
             -framework CoreFoundation -framework IOKit -framework AVFoundation \
-            -framework Foundation -Wl,-sectcreate,__TEXT,__info_plist,Info.plist
+            -framework Foundation -Wl,-sectcreate,__TEXT,__info_plist,build/Info.plist
+# One version for the whole project: the VERSION file at the top of the repo.
+VERSION  := $(shell tr -d '[:space:]' < ../VERSION)
 
 C_SRC    := main.c OutputFallback.c
 CPP_SRC  := EqBridge.cpp
 HEADERS  := EqBridge.hpp MicrophonePermission.h OutputFallback.h
+# The C++ side is built from the header-only DSP library. Without this, a
+# change to the profile reader or the filters would not rebuild the daemon.
+DSP_HEADERS := $(wildcard ../dsp/include/honesteq/*.hpp)
 
 C_OBJS   := $(patsubst %.c,build/%.o,$(C_SRC))
 CPP_OBJS := $(patsubst %.cpp,build/%.o,$(CPP_SRC))
@@ -27,7 +32,7 @@ build/%.o: %.c $(HEADERS)
 	@mkdir -p build
 	$(CC) $(CFLAGS) -c $< -o $@
 
-build/%.o: %.cpp $(HEADERS)
+build/%.o: %.cpp $(HEADERS) $(DSP_HEADERS)
 	@mkdir -p build
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
@@ -35,21 +40,33 @@ build/MicrophonePermission.o: MicrophonePermission.m MicrophonePermission.h
 	@mkdir -p build
 	$(CC) $(CFLAGS) -fobjc-arc -c $< -o $@
 
-$(BIN): $(OBJS) Info.plist Makefile
+# Info.plist with the project version written in. This copy is embedded in the
+# executable and put in the bundle.
+build/Info.plist: Info.plist ../VERSION
+	@mkdir -p build
+	cp Info.plist $@
+	/usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $(VERSION)" $@
+
+$(BIN): $(OBJS) build/Info.plist Makefile
 	$(CXX) $(CXXFLAGS) $(LDFLAGS) $(OBJS) -o $(BIN)
 	codesign --force --sign "$(CODESIGN_IDENTITY)" --identifier com.honesteq.audio $(BIN)
 	codesign --verify --strict --all-architectures $(BIN)
 
-$(BUNDLE)/Contents/MacOS/honesteq-daemon: $(BIN) Info.plist
+$(BUNDLE)/Contents/MacOS/honesteq-daemon: $(BIN) build/Info.plist
 	mkdir -p $(BUNDLE)/Contents/MacOS
 	cp $(BIN) $@
-	cp Info.plist $(BUNDLE)/Contents/Info.plist
+	cp build/Info.plist $(BUNDLE)/Contents/Info.plist
 	codesign --force --sign "$(CODESIGN_IDENTITY)" $(BUNDLE)
 	codesign --verify --strict --all-architectures $(BUNDLE)
 
-test: build/test-permission build/test-output-fallback
+test: build/test-permission build/test-output-fallback build/test-eq-bridge
 	./build/test-permission
 	./build/test-output-fallback
+	./build/test-eq-bridge
+
+build/test-eq-bridge: tests/test_eq_bridge.cpp EqBridge.cpp EqBridge.hpp $(DSP_HEADERS)
+	@mkdir -p build
+	$(CXX) -std=c++17 -I../dsp/include -Wall -Wextra -Werror $< EqBridge.cpp -o $@
 
 build/test-output-fallback: tests/test_output_fallback.c OutputFallback.c OutputFallback.h
 	@mkdir -p build

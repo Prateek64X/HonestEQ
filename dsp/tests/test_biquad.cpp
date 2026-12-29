@@ -15,6 +15,7 @@
 #include "MicroTest.hpp"
 #include "honesteq/Biquad.hpp"
 #include "honesteq/BiquadChain.hpp"
+#include "honesteq/PeaceConfig.hpp"
 
 #include <cmath>
 #include <vector>
@@ -214,6 +215,107 @@ MICRO_TEST(BiquadChain_31Band_BehavesAsExpected) {
         peak = std::fmax(peak, std::fabs(s));
     }
     REQUIRE(peak < 8.0);  // 31 bands of ±3 dB with -3 dB preamp: bounded
+}
+
+// ---------------------------------------------------------------------------
+// 7. Profile reader: both formats. The same samples are checked against the
+//    app's reader in app/Tests/HonestEQTests/ImportedProfileTests.swift —
+//    keep the two in step.
+// ---------------------------------------------------------------------------
+static void requireBand(const BandSpec& b, double fc, double gain, double q) {
+    REQUIRE_NEAR(b.frequencyHz, fc, 1e-9);
+    REQUIRE_NEAR(b.gainDb, gain, 1e-9);
+    REQUIRE_NEAR(b.q, q, 1e-9);
+}
+
+MICRO_TEST(ProfileReader_PeaceFormat) {
+    Profile p;
+    parsePeaceProfile(
+        "Name: Warm Night\n"
+        "HonestEQ version: 0.1.0\n"
+        "Date: 2026-12-29\n"
+        "# made for the couch\n"
+        "\n"
+        "Preamp: -2.5 dB\n"
+        "\n"
+        "Filter 1: ON PK Fc 100 Hz Gain 3 dB Q 4.32\n"
+        "Filter 2: OFF PK Fc 1000 Hz Gain -1.5 dB Q 1\r\n", p);
+    REQUIRE_NEAR(p.preampDb, -2.5, 1e-9);
+    REQUIRE(p.bands.size() == 2);
+    requireBand(p.bands[0], 100, 3, 4.32);
+    requireBand(p.bands[1], 1000, -1.5, 1);
+    REQUIRE(p.bands[0].enabled);
+    REQUIRE(!p.bands[1].enabled);
+}
+
+MICRO_TEST(ProfileReader_HonestEQFormatWrittenByHand) {
+    Profile p;
+    parsePeaceProfile(
+        "name: test profile bass\n"
+        "preamp: -5.5 db\n"
+        "\n"
+        "band 1: 32 hz, gain 5 db, q 0.71\n"
+        "Band 2: 64Hz 4dB Q 1.41\n"
+        "band 3: off 125 hz, gain 2.5 db\n"
+        "band 4: ls 250 hz gain 1 db q 0.7\n", p);
+    REQUIRE_NEAR(p.preampDb, -5.5, 1e-9);
+    REQUIRE(p.bands.size() == 4);
+    requireBand(p.bands[0], 32, 5, 0.71);
+    requireBand(p.bands[1], 64, 4, 1.41);
+    requireBand(p.bands[2], 125, 2.5, 1.41);   // no Q given: the default
+    requireBand(p.bands[3], 250, 1, 0.7);
+    REQUIRE(p.bands[0].enabled && p.bands[1].enabled && !p.bands[2].enabled && p.bands[3].enabled);
+    REQUIRE(p.bands[0].type == BiquadType::PeakingEQ);
+    REQUIRE(p.bands[3].type == BiquadType::LowShelf);
+}
+
+MICRO_TEST(ProfileReader_TypeNamesBandwidthAndUnsupportedLines) {
+    Profile p;
+    parsePeaceProfile(
+        "Preamp: -6.2 dB\n"
+        "Filter 1: ON LSC Fc 105 Hz Gain 6.5 dB Q 0.70\n"
+        "Filter 2: ON PK Fc 2000 Hz Gain -3 dB BW Oct 1\n"
+        "Filter 3: ON HSC Fc 10000 Hz Gain -2 dB Q 0.70\n"
+        "Filter 4: ON XYZ Fc 500 Hz Gain 1 dB Q 1\n"      // unknown type
+        "Filter 5: ON PK Gain 1 dB Q 1\n"                 // no frequency
+        "Channel: L R\n"
+        "Include: other.txt\n"
+        "# Preamp: -9 dB\n"                               // commented out
+        "# Filter 6: ON PK Fc 50 Hz Gain 9 dB Q 1\n", p);
+    REQUIRE_NEAR(p.preampDb, -6.2, 1e-9);
+    REQUIRE(p.bands.size() == 3);
+    REQUIRE(p.bands[0].type == BiquadType::LowShelf);
+    REQUIRE(p.bands[1].type == BiquadType::PeakingEQ);
+    REQUIRE(p.bands[2].type == BiquadType::HighShelf);
+    REQUIRE_NEAR(p.bands[1].q, std::sqrt(2.0), 1e-9);    // BW Oct 1
+}
+
+MICRO_TEST(ProfileReader_TypingMistakes) {
+    Profile p;
+    parsePeaceProfile(
+        "Name: My profile Test 2\n"
+        "Preamp: -2.5 dB\n"
+        "Filter 1: 20 Hz gain -3.112a dB Q 4.32b\n"          // letters stuck to numbers
+        "sd21 2: ON PK Fc 25 Hz Gain -2.5 dB Q 4.32\n"       // not Filter or Band
+        "Filter 3: ON PK Fc 16000 Hz Gain 0.6 dB Q 4.32\n", p);
+    REQUIRE_NEAR(p.preampDb, -2.5, 1e-9);
+    REQUIRE(p.bands.size() == 1);
+    requireBand(p.bands[0], 16000, 0.6, 4.32);
+
+    auto bands = [](const char* line) { Profile q; parsePeaceProfile(line, q); return q.bands.size(); };
+    REQUIRE(bands("band 1: 64Hz 4dB q 1.41") == 1);
+    REQUIRE(bands("band 1: fc 64hz gain 4db q 1.41") == 1);
+    REQUIRE(bands("band 1: 64 hz, gain 3.1l2 db") == 0);
+    REQUIRE(bands("band 1: 64 hz, gain 4 db, q 4.32b") == 0);
+    REQUIRE(bands("band 1: 64x hz, gain 4 db") == 0);
+    REQUIRE(bands("band 1: fc 64db, gain 4 db") == 0);      // wrong unit for the value
+
+    Profile bad;
+    parsePeaceProfile("preamp: -2.5x db\nband 1: 64 hz, gain 4 db\n", bad);
+    REQUIRE_NEAR(bad.preampDb, 0.0, 1e-9);
+    Profile good;
+    parsePeaceProfile("preamp: -2.5dB\nband 1: 64 hz\n", good);
+    REQUIRE_NEAR(good.preampDb, -2.5, 1e-9);
 }
 
 int main() {

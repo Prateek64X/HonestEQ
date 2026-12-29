@@ -23,10 +23,7 @@ struct BandColumn: View {
             // Frequency (Hz)
             TextField("", value: $band.frequencyHz,
                       format: .number.precision(.fractionLength(0)))
-                .textFieldStyle(.roundedBorder)
-                .frame(width: Self.textFieldWidth, height: Self.cellHeight)
-                .multilineTextAlignment(.center)
-                .font(.caption)
+                .modifier(BandCell())
 
             // Vertical gain slider (−12 to +12 dB, 5 tick marks: ±12, ±6, 0)
             VerticalSlider(value: $band.gainDb, range: -12...12, tickCount: 5)
@@ -35,18 +32,29 @@ struct BandColumn: View {
             // Gain in dB
             TextField("", value: $band.gainDb,
                       format: .number.precision(.fractionLength(1)))
-                .textFieldStyle(.roundedBorder)
-                .frame(width: Self.textFieldWidth, height: Self.cellHeight)
-                .multilineTextAlignment(.center)
-                .font(.caption)
+                .modifier(BandCell())
 
             // Q factor
             TextField("", value: $band.q,
                       format: .number.precision(.fractionLength(2)))
-                .textFieldStyle(.roundedBorder)
-                .frame(width: Self.textFieldWidth, height: Self.cellHeight)
-                .multilineTextAlignment(.center)
-                .font(.caption)
+                .modifier(BandCell())
         }
+    }
+}
+
+/// Look of one number box in a band column. Drawn by hand instead of
+/// `.roundedBorder`: the system style reserves about 9 pt of padding on each
+/// side, which clipped "4.32" and "4,064" in a 40 pt box. Plain style leaves
+/// the whole width to the text.
+private struct BandCell: ViewModifier {
+    func body(content: Content) -> some View {
+        content
+            .textFieldStyle(.plain)
+            .multilineTextAlignment(.center)
+            .font(.caption)
+            .padding(.horizontal, 2)
+            .frame(width: BandColumn.textFieldWidth, height: BandColumn.cellHeight)
+            .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 5))
+            .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(.quaternary))
     }
 }

@@ -37,7 +37,7 @@ struct MainWindow: View {
             Divider()
             BandEditorView()
             Divider()
-            ProfileSection()
+            ProfileSection(showSidebar: $showSidebar)
         }
         // Zero top padding — Pre-Amp label sits right under the titlebar.
         // Side and bottom padding stay comfortable at 16 pt.

@@ -19,8 +19,16 @@ struct DBGrid: View {
     /// empirically against the actual NSSlider rendering on macOS 14 and
     /// let the 0 dB grid line hit each slider's 0 thumb position pixel-
     /// accurately.
-    let thumbPaddingTop:    CGFloat = 12
-    let thumbPaddingBottom: CGFloat = 8
+    static let thumbPaddingTop:    CGFloat = 12
+    static let thumbPaddingBottom: CGFloat = 8
+
+    /// Vertical position of a dB value inside a slider area of `height`.
+    /// The one place this is computed: grid lines here and the dB scale
+    /// labels in BandEditorView both call it, so they cannot drift apart.
+    static func y(forDb dB: Int, height: CGFloat) -> CGFloat {
+        let usable = height - thumbPaddingTop - thumbPaddingBottom
+        return thumbPaddingTop + usable * CGFloat(12 - dB) / 24.0   // +12 top, −12 bottom
+    }
 
     // dB values with visible grid lines. Order: top of scale → bottom.
     private let stops: [(dB: Int, prominent: Bool)] = [
@@ -37,26 +45,19 @@ struct DBGrid: View {
 
     var body: some View {
         GeometryReader { geo in
-            let usable = geo.size.height - thumbPaddingTop - thumbPaddingBottom
             ZStack {
                 ForEach(0..<stops.count, id: \.self) { i in
                     let s = stops[i]
-                    let t = fractionForDb(s.dB)   // 0 = top (+12), 1 = bottom (-12)
                     line(prominent: s.prominent)
                         .frame(width: geo.size.width)
                         .position(x: geo.size.width / 2,
-                                  y: thumbPaddingTop + usable * t)
+                                  y: Self.y(forDb: s.dB, height: geo.size.height))
                 }
             }
         }
         .frame(height: height)
         // Not interactive — grid never blocks slider drags.
         .allowsHitTesting(false)
-    }
-
-    /// Convert dB (−12…+12) → vertical fraction (0 at top, 1 at bottom).
-    private func fractionForDb(_ dB: Int) -> CGFloat {
-        return CGFloat(12 - dB) / 24.0
     }
 
     private func line(prominent: Bool) -> some View {

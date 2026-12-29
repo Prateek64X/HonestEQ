@@ -16,5 +16,9 @@ let package = Package(
             name: "HonestEQ",
             path: "Sources/HonestEQ"
         ),
+        .testTarget(
+            name: "HonestEQTests",
+            dependencies: ["HonestEQ"]
+        ),
     ]
 )

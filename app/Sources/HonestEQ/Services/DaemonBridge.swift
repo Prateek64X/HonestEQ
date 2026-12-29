@@ -60,6 +60,8 @@ final class DaemonBridge: ObservableObject {
         var preampDb: Double
         var wetPercent: Double
         var isEqActive: Bool
+        /// Current output device is set to EQ off: write flat, like bypass.
+        var deviceBypassed: Bool
         var bands: [Band]
         var profileName: String
     }
@@ -122,12 +124,13 @@ final class DaemonBridge: ObservableObject {
             state.$bands
         )
         coreFields
-            .combineLatest(state.$activeProfileName)
-            .map { core, name -> Snapshot in
+            .combineLatest(state.$activeProfileName, state.$deviceBypassed)
+            .map { core, name, bypassed -> Snapshot in
                 Snapshot(
                     preampDb: core.0,
                     wetPercent: core.1,
                     isEqActive: core.2,
+                    deviceBypassed: bypassed,
                     bands: core.3,
                     profileName: name
                 )
@@ -162,6 +165,8 @@ final class DaemonBridge: ObservableObject {
     ///
     /// Bypass semantics:
     ///   - isEqActive == false → all bands 0 dB, preamp 0 (identity chain)
+    ///   - deviceBypassed      → same; the device is set to EQ off, so the
+    ///     profile shown in the UI must not reach it
     ///   - wetPercent          → linear scale on preamp AND every band gain
     ///     (100% = as-written; 0% = flat; 50% = half strength)
     nonisolated private static func serialize(_ snap: Snapshot) -> String {
@@ -169,7 +174,7 @@ final class DaemonBridge: ObservableObject {
         let effectivePreamp: Double
         let effectiveBands: [Band]
 
-        if !snap.isEqActive || wet == 0 {
+        if !snap.isEqActive || snap.deviceBypassed || wet == 0 {
             effectivePreamp = 0
             effectiveBands = snap.bands.map { band in
                 var b = band

@@ -33,8 +33,12 @@ $(BIN): $(SOURCES) | $(BIN_DIR)
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $(SOURCES)
 	@echo "Built $@"
 
-$(PLIST_DST): $(PLIST_SRC) | $(BUNDLE_DIR)/Contents
+# One version for the whole project: the VERSION file at the top of the repo.
+VERSION      := $(shell tr -d '[:space:]' < ../VERSION)
+
+$(PLIST_DST): $(PLIST_SRC) ../VERSION | $(BUNDLE_DIR)/Contents
 	cp $(PLIST_SRC) $(PLIST_DST)
+	/usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $(VERSION)" $(PLIST_DST)
 
 $(BIN_DIR) $(BUNDLE_DIR)/Contents:
 	mkdir -p $@

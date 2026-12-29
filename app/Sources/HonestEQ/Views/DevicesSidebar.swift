@@ -1,9 +1,9 @@
 // DevicesSidebar.swift — right-side collapsible panel.
 // docs/ui-design.md §"Sidebar (right side)"
 //
-// Simplified per-device UX: a list of output devices, each with a
-// dedicated on/off toggle for whether HonestEQ's EQ should apply when
-// that device is the active output.
+// The real output devices, each with its default profile and a switch: EQ on
+// or off for that device. A switch saves DeviceProfiles.plist, the file the
+// daemon reads. Plan and rules: docs/devices-panel-plan.md
 //
 // This mirrors Peace EQ's per-device enable/disable model — plug in
 // different headphones, HonestEQ automatically applies (or bypasses) EQ
@@ -18,33 +18,25 @@ import SwiftUI
 struct DevicesSidebar: View {
     @EnvironmentObject var state: AppState
 
-    // Placeholder device list — real CoreAudio enumeration lands in
-    // a follow-up iteration (Model/OutputDevice.swift).
-    @State private var devices: [DevicePlaceholder] = [
-        .init(name: "External Headphones", isCurrentOutput: true,  eqEnabled: true),
-        .init(name: "MacBook Air Speakers", isCurrentOutput: false, eqEnabled: false),
-        .init(name: "Sony CH-720N (USB)",   isCurrentOutput: false, eqEnabled: true),
-    ]
-
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text("DEVICES")
                 .font(.caption)
                 .foregroundStyle(.secondary)
 
-            Text("Enable EQ per output device")
+            Text("Turn EQ on or off per device")
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
 
             VStack(spacing: 8) {
-                ForEach($devices) { $device in
-                    deviceRow($device)
+                ForEach(state.panelDevices) { device in
+                    deviceRow(device)
                 }
             }
 
             Spacer()
 
-            Text("EQ is applied when the toggled device is the active system output. macOS Sound Settings selects the active output.")
+            Text("Each device plays its default profile when it is plugged in. To change a default, select a profile and click the star while that device is playing. EQ is heard when HonestEQ is the system output.")
                 .font(.caption)
                 .foregroundStyle(.tertiary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -53,42 +45,48 @@ struct DevicesSidebar: View {
         .background(.regularMaterial)
     }
 
-    private func deviceRow(_ device: Binding<DevicePlaceholder>) -> some View {
+    private func deviceRow(_ device: AppState.PanelDevice) -> some View {
         HStack {
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 6) {
-                    Image(systemName: iconFor(device.wrappedValue.name))
+                    Image(systemName: deviceIconName(device.name))
                         .foregroundStyle(.secondary)
-                    Text(device.wrappedValue.name)
+                    Text(device.name)
                         .font(.callout)
+                        .foregroundStyle(device.connected ? .primary : .secondary)
+                        .lineLimit(1)
                 }
-                if device.wrappedValue.isCurrentOutput {
+                if device.isCurrentOutput {
                     Text("Current output")
                         .font(.caption2)
                         .foregroundStyle(.tint)
+                } else if !device.connected {
+                    Text("Not connected")
+                        .font(.caption2)
+                        .foregroundStyle(.tertiary)
                 }
             }
             Spacer()
-            Toggle("", isOn: device.eqEnabled)
+            Toggle("", isOn: Binding(
+                get: { device.on },
+                set: { state.setDevice(device.name, enabled: $0) }))
                 .toggleStyle(.switch)
                 .labelsHidden()
                 .controlSize(.mini)
+                // Turning off is always allowed. Turning on needs a profile:
+                // the device's default, or a saved profile to become it.
+                .disabled(!device.on && device.defaultProfile == nil && !state.activeProfileIsSaved)
+                .accessibilityLabel("EQ for \(device.name)")
         }
-    }
-
-    private func iconFor(_ name: String) -> String {
-        let lower = name.lowercased()
-        if lower.contains("speaker") { return "speaker.wave.2.fill" }
-        if lower.contains("usb")     { return "cable.connector" }
-        if lower.contains("airpod")  { return "airpodspro" }
-        return "headphones"
     }
 }
 
-// Placeholder — real OutputDevice model comes in a follow-up.
-private struct DevicePlaceholder: Identifiable {
-    let id = UUID()
-    let name: String
-    let isCurrentOutput: Bool
-    var eqEnabled: Bool
+/// SF Symbol for an output device, guessed from its name. Shared with the
+/// "Applicable devices" icons in ProfileSection.
+func deviceIconName(_ name: String) -> String {
+    let lower = name.lowercased()
+    if lower.contains("speaker") { return "speaker.wave.2.fill" }
+    if lower.contains("usb")     { return "cable.connector" }
+    if lower.contains("airpod")  { return "airpodspro" }
+    return "headphones"
 }
