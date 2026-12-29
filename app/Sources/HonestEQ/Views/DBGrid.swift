@@ -13,14 +13,14 @@ import SwiftUI
 struct DBGrid: View {
     /// Height of the vertical slider portion this grid overlays.
     let height: CGFloat
-    /// Thumb-padding at slider top and bottom. macOS NSSlider (controlSize
-    /// .small) is not perfectly symmetric vertically — the thumb at 0 dB
-    /// sits a hair below the geometric centre. These values were measured
-    /// empirically against the actual NSSlider rendering on macOS 14 and
-    /// let the 0 dB grid line hit each slider's 0 thumb position pixel-
-    /// accurately.
-    static let thumbPaddingTop:    CGFloat = 12
-    static let thumbPaddingBottom: CGFloat = 8
+    /// Distance from the slider's ends to the thumb's centre at +12 and
+    /// −12 dB, for NSSlider (controlSize .small). It does not depend on the
+    /// slider's height. On macOS 26 the thumb is 20 pt tall and its travel is
+    /// centred; macOS 14 was measured with 0 dB a hair below the centre.
+    static let thumbPaddingTop: CGFloat = {
+        if #available(macOS 26, *) { return 10 } else { return 12 }
+    }()
+    static let thumbPaddingBottom: CGFloat = 20 - thumbPaddingTop
 
     /// Vertical position of a dB value inside a slider area of `height`.
     /// The one place this is computed: grid lines here and the dB scale

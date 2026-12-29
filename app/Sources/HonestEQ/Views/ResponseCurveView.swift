@@ -23,6 +23,7 @@ struct ResponseCurveView: View {
     let bands: [Band]
     let preampDb: Double
     let intensity: Double    // 0.0 – 1.0+  (from wetPercent / 100)
+    /// The curve is not being applied (EQ off or on standby): drawn in grey.
     let bypassed: Bool
 
     /// How many frequency points to sample across the curve. 300 is plenty
@@ -38,13 +39,10 @@ struct ResponseCurveView: View {
     /// Vertical range of the plotted curve, in dB.
     private static let displayRangeDb: Double = 12
 
-    /// Must match DBGrid's thumb-padding values exactly so the curve's 0 dB
-    /// baseline, ±12 dB extremes, and the DBGrid's horizontal reference
-    /// lines land on the same pixels. NSSlider (controlSize .small) is not
-    /// perfectly symmetric vertically; these numbers were measured against
-    /// its actual thumb positions on macOS 14.
-    private let thumbPaddingTop:    CGFloat = 12
-    private let thumbPaddingBottom: CGFloat = 8
+    /// DBGrid's values, so the curve and the reference lines land on the same
+    /// pixels.
+    private let thumbPaddingTop = DBGrid.thumbPaddingTop
+    private let thumbPaddingBottom = DBGrid.thumbPaddingBottom
 
     var body: some View {
         Canvas { context, size in
@@ -63,7 +61,7 @@ struct ResponseCurveView: View {
         guard firstFreq > 0, lastFreq > firstFreq else { return }
         let ratio = lastFreq / firstFreq
 
-        // Vertical usable area = frame minus asymmetric thumb padding.
+        // Vertical usable area = frame minus thumb padding.
         // Zero-dB baseline y lands on DBGrid's 0 dB line pixel-for-pixel.
         let usable = size.height - thumbPaddingTop - thumbPaddingBottom
         let zeroY  = thumbPaddingTop + usable / 2
