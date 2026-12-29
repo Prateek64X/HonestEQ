@@ -10,11 +10,15 @@ import SwiftUI
 
 struct BandColumn: View {
     @Binding var band: Band
+    /// Set by BandEditorView from the height it has.
+    let sliderHeight: CGFloat
 
     /// Column width — tightened so more bands fit at typical window sizes.
     /// Text-field cells inside are narrower still (text is centered).
     static let columnWidth: CGFloat = 44
-    static let sliderHeight: CGFloat = 220
+    static let minSliderHeight: CGFloat = 220
+    /// Taller adds nothing; a tall window gives the rest to the bottom panel.
+    static let maxSliderHeight: CGFloat = 290
     static let cellHeight: CGFloat = 22
     static let textFieldWidth: CGFloat = 40   // slightly narrower than the column
 
@@ -27,7 +31,7 @@ struct BandColumn: View {
 
             // Vertical gain slider (−12 to +12 dB, 5 tick marks: ±12, ±6, 0)
             VerticalSlider(value: $band.gainDb, range: -12...12, tickCount: 5)
-                .frame(width: Self.columnWidth, height: Self.sliderHeight)
+                .frame(width: Self.columnWidth, height: sliderHeight)
 
             // Gain in dB
             TextField("", value: $band.gainDb,

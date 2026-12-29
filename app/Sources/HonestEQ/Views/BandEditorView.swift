@@ -56,9 +56,30 @@ struct BandEditorView: View {
 
     // MARK: Grid — fixed labels on the left, scrolling band columns on the right
 
+    /// Everything in the grid except the sliders: three rows of boxes, the 4 pt
+    /// gaps between the rows, then 5 pt and the scroll bar. The bar's space
+    /// stays blank while all bands fit, so nothing jumps.
+    private static let heightAroundSliders = BandColumn.cellHeight * 3 + 4 * 3
+        + 5 + NSScroller.scrollerWidth(for: .regular, scrollerStyle: .legacy)
+
+    /// The sliders take the height that is offered, within their limits. The
+    /// labels, reference lines and curve all get the same slider height, so
+    /// they stay lined up at any size.
     private var grid: some View {
+        GeometryReader { geo in
+            grid(sliderHeight: max(BandColumn.minSliderHeight,
+                                   geo.size.height - Self.heightAroundSliders))
+        }
+        .frame(minHeight: BandColumn.minSliderHeight + Self.heightAroundSliders,
+               maxHeight: BandColumn.maxSliderHeight + Self.heightAroundSliders)
+        // The bar has about 3 pt of empty space on each side. With the 12 pt
+        // between sections cut to 5 pt here, both gaps look like 8 pt.
+        .padding(.bottom, -7)
+    }
+
+    private func grid(sliderHeight: CGFloat) -> some View {
         HStack(alignment: .top, spacing: 8) {
-            labelColumn
+            labelColumn(sliderHeight: sliderHeight)
 
             PersistentHorizontalScrollView {
                 // Three layers, back to front:
@@ -68,7 +89,7 @@ struct BandEditorView: View {
                 ZStack(alignment: .top) {
                     VStack(spacing: 0) {
                         Spacer().frame(height: BandColumn.cellHeight + 4)
-                        DBGrid(height: BandColumn.sliderHeight)
+                        DBGrid(height: sliderHeight)
                     }
 
                     VStack(spacing: 0) {
@@ -77,22 +98,20 @@ struct BandEditorView: View {
                             bands: state.bands,
                             preampDb: state.preampDb,
                             intensity: state.wetPercent / 100.0,
-                            bypassed: !state.isEqActive
+                            bypassed: state.eqStatus != .on
                         )
-                        .frame(height: BandColumn.sliderHeight)
+                        .frame(height: sliderHeight)
                         // No outer padding — ResponseCurveView applies the
-                        // same asymmetric thumb-padding (12 top, 8 bottom) as
-                        // DBGrid internally, so both draw in the identical
-                        // frame and share pixel-perfect 0 dB alignment.
+                        // same thumb-padding as DBGrid internally, so both
+                        // draw in one frame with the same 0 dB line.
                     }
 
                     HStack(alignment: .top, spacing: 2) {
                         ForEach($state.bands) { $band in
-                            BandColumn(band: $band)
+                            BandColumn(band: $band, sliderHeight: sliderHeight)
                         }
                     }
                 }
-                .padding(.bottom, 8)
                 .padding(.trailing, 4)
                 // Pin to the top. Otherwise the hosting view centres this
                 // content in the leftover height and every row sits lower
@@ -100,49 +119,47 @@ struct BandEditorView: View {
                 .frame(maxHeight: .infinity, alignment: .top)
             }
             .frame(maxWidth: .infinity)
-            .frame(height: BandColumn.cellHeight * 3
-                         + BandColumn.sliderHeight
-                         + 8 * 3
-                         + 8
-                         + 20)
+            .frame(height: sliderHeight + Self.heightAroundSliders)
         }
     }
 
     // MARK: Row labels (Freq / dB scale / dB / Q)
 
-    private var labelColumn: some View {
-        VStack(spacing: 4) {
+    private func labelColumn(sliderHeight: CGFloat) -> some View {
+        // As wide as its widest label, "Freq (Hz)", so that label starts at the
+        // same left edge as the "EQ Bands" title. All labels end at one edge.
+        VStack(alignment: .trailing, spacing: 4) {
             // Aligns with frequency input row.
-            // Short form: "Frequency (Hz)" does not fit the 72 pt column.
+            // Short form of "Frequency (Hz)", to keep the column narrow.
             Text("Freq (Hz)")
                 .font(.caption)
                 .foregroundStyle(.secondary)
-                .frame(height: BandColumn.cellHeight, alignment: .center)
+                .fixedSize()
+                .frame(height: BandColumn.cellHeight)
+                .padding(.trailing, 4)
                 .help("Frequency (Hz)")
 
             // dB scale beside the sliders — matches the tick marks the
             // NSSliders render on their leading edge.
             dbScale
-                .frame(height: BandColumn.sliderHeight)
+                .frame(width: 40, height: sliderHeight)
 
-            // Aligns with dB row. Right-aligned, with the same inset as the
-            // +12 … −12 scale above, so the labels form one column.
+            // Aligns with dB row.
             Text("dB")
                 .font(.caption)
                 .foregroundStyle(.secondary)
-                .frame(maxWidth: .infinity, alignment: .trailing)
                 .frame(height: BandColumn.cellHeight)
                 .padding(.trailing, 4)
+                .help("How much this band is boosted or cut.\n±3 dB = gentle\n±6 dB = strong")
 
-            // Aligns with Q row. Right-aligned like dB.
+            // Aligns with Q row.
             Text("Q")
                 .font(.caption)
                 .foregroundStyle(.secondary)
-                .frame(maxWidth: .infinity, alignment: .trailing)
                 .frame(height: BandColumn.cellHeight)
                 .padding(.trailing, 4)
+                .help("How wide the band is. Higher Q = narrower.\n10 bands: Q = 1.41\n31 bands: Q = 4.32")
         }
-        .frame(width: 72)
     }
 
     private var dbScale: some View {

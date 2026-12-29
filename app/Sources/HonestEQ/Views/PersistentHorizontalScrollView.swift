@@ -8,7 +8,7 @@
 //
 // This wraps NSScrollView with:
 //   scrollerStyle       = .legacy        → classic bar at the bottom
-//   autohidesScrollers  = false          → never hides
+//   autohidesScrollers  = true           → hidden only when everything fits
 //   hasVerticalScroller = false          → horizontal only
 //
 // Behaves the same as Finder's list-view horizontal scrollbar — always
@@ -29,7 +29,7 @@ struct PersistentHorizontalScrollView<Content: View>: NSViewRepresentable {
         let scrollView = NSScrollView()
         scrollView.hasHorizontalScroller  = true
         scrollView.hasVerticalScroller    = false
-        scrollView.autohidesScrollers     = false
+        scrollView.autohidesScrollers     = true
         scrollView.scrollerStyle          = .legacy
         scrollView.horizontalScrollElasticity = .automatic
         scrollView.borderType             = .noBorder
@@ -37,6 +37,8 @@ struct PersistentHorizontalScrollView<Content: View>: NSViewRepresentable {
 
         let hosting = NSHostingView(rootView: content)
         hosting.translatesAutoresizingMaskIntoConstraints = false
+        // No required minimum size: the height below follows the window.
+        hosting.sizingOptions = .intrinsicContentSize
         scrollView.documentView = hosting
 
         // The hosting view sizes itself to its intrinsic width (as wide as the
@@ -46,21 +48,14 @@ struct PersistentHorizontalScrollView<Content: View>: NSViewRepresentable {
         NSLayoutConstraint.activate([
             hosting.topAnchor.constraint(equalTo: scrollView.topAnchor),
             hosting.leadingAnchor.constraint(equalTo: scrollView.leadingAnchor),
-            // Match scrollview height so vertical scroll never engages —
-            // horizontal is the only axis we care about here.
-            hosting.heightAnchor.constraint(equalTo: scrollView.heightAnchor,
-                                            constant: -scrollerHeight()),
+            // Match the clip view's height so vertical scroll never engages.
+            // The clip view gets shorter by itself while the bar is shown.
+            hosting.heightAnchor.constraint(equalTo: scrollView.contentView.heightAnchor),
         ])
         return scrollView
     }
 
     func updateNSView(_ scrollView: NSScrollView, context: Context) {
         (scrollView.documentView as? NSHostingView<Content>)?.rootView = content
-    }
-
-    /// Reserve the height of the horizontal scroller so the content doesn't
-    /// get clipped by it.
-    private func scrollerHeight() -> CGFloat {
-        NSScroller.scrollerWidth(for: .regular, scrollerStyle: .legacy)
     }
 }
