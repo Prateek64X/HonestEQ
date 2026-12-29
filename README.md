@@ -8,6 +8,9 @@ If you've EQ'd your headphones with Peace/Equalizer APO on Windows or Poweramp o
 
 HonestEQ is my attempt at doing it right on the Mac, from scratch, with no Apple Developer fee for personal use.
 
+<img width="1421" height="764" alt="Screenshot 2026-12-29 at 5 41 15 AM" src="https://github.com/user-attachments/assets/5222cb76-6b56-460a-b764-84bcd55066fb" />
+
+
 ## What it is
 
 Four components:
