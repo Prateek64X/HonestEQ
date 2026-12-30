@@ -1,9 +1,9 @@
 // DevicesSidebar.swift — right-side collapsible panel.
 // docs/ui-design.md §"Sidebar (right side)"
 //
-// The real output devices, each with its default profile and a switch: EQ on
-// or off for that device. A switch saves DeviceProfiles.plist, the file the
-// daemon reads. Plan and rules: docs/devices-panel-plan.md
+// The real output devices, each with a switch: EQ on or off for that device in
+// the selected profile. Save stores the switches in DeviceProfiles.plist, the
+// file the daemon reads. Plan and rules: docs/devices-panel-plan.md
 //
 // This mirrors Peace EQ's per-device enable/disable model — plug in
 // different headphones, HonestEQ automatically applies (or bypasses) EQ
@@ -24,7 +24,7 @@ struct DevicesSidebar: View {
                 .font(.caption)
                 .foregroundStyle(.secondary)
 
-            Text("Turn EQ on or off per device")
+            Text("Turn EQ on or off per device for this profile")
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
 
@@ -36,7 +36,7 @@ struct DevicesSidebar: View {
 
             Spacer()
 
-            Text("Each device plays its default profile when it is plugged in. To change a default, select a profile and click the star while that device is playing. EQ is heard when HonestEQ is the system output.")
+            Text("Each profile has its own switches. Turn a device on and save, and this profile is used whenever that device is plugged in. EQ is heard when HonestEQ is the system output.")
                 .font(.caption)
                 .foregroundStyle(.tertiary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -73,9 +73,9 @@ struct DevicesSidebar: View {
                 .toggleStyle(.switch)
                 .labelsHidden()
                 .controlSize(.mini)
-                // Turning off is always allowed. Turning on needs a profile:
-                // the device's default, or a saved profile to become it.
-                .disabled(!device.on && device.defaultProfile == nil && !state.activeProfileIsSaved)
+                // Turning off is always allowed. Turning on needs a saved
+                // profile, because the switch is saved for that profile.
+                .disabled(!device.on && !state.activeProfileIsSaved)
                 .accessibilityLabel("EQ for \(device.name)")
         }
     }

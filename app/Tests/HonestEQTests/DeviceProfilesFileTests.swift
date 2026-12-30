@@ -7,42 +7,60 @@ final class DeviceProfilesFileTests: XCTestCase {
         (map[device]?["profile"] as? String, map[device]?["enabled"] as? Bool)
     }
 
-    func testSwitchAndDefaultRules() {
+    func testSwitchesPerProfile() {
+        // A file from before profiles had their own switches: a device is on
+        // only in its default profile.
         var map: DeviceProfilesFile.Map = [
-            "Headphones": ["profile": "A", "enabled": true, "note": "keep me"],
-            "Speakers":   ["profile": "",  "enabled": false],
+            "Headphones": ["profile": "p1", "enabled": true, "note": "keep me"],
+            "Speakers":   ["profile": "p1", "enabled": true],
         ]
-        func on(_ d: String, _ e: Bool, selected: String) {
-            map = DeviceProfilesFile.settingEnabled(map, device: d, enabled: e, fallbackProfile: selected)
+        func on(_ device: String, _ profile: String) -> Bool {
+            DeviceProfilesFile.isOn(map[device], in: profile)
         }
+        func save(_ profile: String, _ switches: [String: Bool]) {
+            map = DeviceProfilesFile.saving(map, profile: profile, switches: switches)
+        }
+        XCTAssertTrue(on("Speakers", "p1"))
+        XCTAssertFalse(on("Speakers", "p2"))
+        XCTAssertFalse(on("Unknown", "p1"))
 
-        // Switch on, device has no default: it takes the selected profile.
-        on("Speakers", true, selected: "A")
-        XCTAssert(entry(map, "Speakers") == ("A", true))
-        // Switch off: the default stays.
-        on("Speakers", false, selected: "B")
-        XCTAssert(entry(map, "Speakers") == ("A", false))
-        // Switch on again while another profile is selected: the default stays.
-        on("Speakers", true, selected: "B")
-        XCTAssert(entry(map, "Speakers") == ("A", true))
+        // Speakers on in p2: p2 is what the daemon applies for them now. The
+        // headphones keep p1, and p1 keeps its own switches.
+        save("p2", ["Speakers": true])
+        XCTAssert(entry(map, "Speakers") == ("p2", true))
+        XCTAssert(entry(map, "Headphones") == ("p1", true))
+        XCTAssertTrue(on("Speakers", "p1"))
+        XCTAssertFalse(on("Headphones", "p2"))
 
-        // Star: the default changes, EQ on/off does not.
-        map = DeviceProfilesFile.settingDefault(map, device: "Headphones", profile: "C")
-        XCTAssert(entry(map, "Headphones") == ("C", true))
-        on("Headphones", false, selected: "A")
-        map = DeviceProfilesFile.settingDefault(map, device: "Headphones", profile: "A")
-        XCTAssert(entry(map, "Headphones") == ("A", false))
-        // Keys this app does not know survive both edits.
+        // Off in a profile that is not the default: the daemon's part stays.
+        save("p1", ["Speakers": false])
+        XCTAssert(entry(map, "Speakers") == ("p2", true))
+        XCTAssertFalse(on("Speakers", "p1"))
+
+        // Off in the default profile: another profile that has it on takes over.
+        save("p3", ["Speakers": true])
+        save("p3", ["Speakers": false])
+        XCTAssert(entry(map, "Speakers") == ("p2", true))
+        // None left: the default stays, with EQ off.
+        save("p2", ["Speakers": false])
+        XCTAssert(entry(map, "Speakers") == ("p2", false))
+
+        // A device seen for the first time, and keys this app does not know.
+        save("p1", ["USB DAC": true, "Headphones": false])
+        XCTAssert(entry(map, "USB DAC") == ("p1", true))
         XCTAssertEqual(map["Headphones"]?["note"] as? String, "keep me")
+    }
 
-        // One profile can be the default of several devices.
-        XCTAssert(entry(map, "Speakers").0 == entry(map, "Headphones").0)
-
-        // A device seen for the first time.
-        map = DeviceProfilesFile.settingDefault(map, device: "USB DAC", profile: "B")
-        XCTAssert(entry(map, "USB DAC") == ("B", true))
-        map = DeviceProfilesFile.settingEnabled([:], device: "New", enabled: false, fallbackProfile: "A")
-        XCTAssert(entry(map, "New") == ("", false))
+    /// A new profile takes the switches on the screen; defaults do not move.
+    func testAddedProfileTakesSwitches() {
+        let map = DeviceProfilesFile.addingProfile([
+            "Headphones": ["profile": "p1", "enabled": true],
+            "Speakers":   ["profile": "p1", "enabled": true],
+        ], "new", onDevices: ["Headphones"])
+        XCTAssertTrue(DeviceProfilesFile.isOn(map["Headphones"], in: "new"))
+        XCTAssertFalse(DeviceProfilesFile.isOn(map["Speakers"], in: "new"))
+        XCTAssert(entry(map, "Headphones") == ("p1", true))
+        XCTAssert(entry(map, "Speakers") == ("p1", true))
     }
 
     /// Reads the real device list of this Mac: the Core Audio calls must not
@@ -175,6 +193,6 @@ final class DeviceProfilesFileTests: XCTestCase {
 
         // Last profile deleted: the devices have no default.
         let cleared = DeviceProfilesFile.replacingProfile(map, old: "p2", with: "")
-        XCTAssert(entry(cleared, "Headphones") == ("", true))
+        XCTAssert(entry(cleared, "Headphones") == ("", false))
     }
 }

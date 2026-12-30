@@ -23,7 +23,9 @@ final class AppState: ObservableObject {
     }
 
     // MARK: Profiles
-    @Published var activeProfileName: String = "No profile"
+    @Published var activeProfileName: String = "No profile" {
+        didSet { updateDeviceBypassed() }
+    }
     /// File names in Profiles/ without ".txt" — the identity of a profile
     /// (DeviceProfiles.plist and the daemon refer to it). Sorted by title.
     @Published var savedProfiles: [String] = []
@@ -65,10 +67,14 @@ final class AppState: ObservableObject {
     // MARK: Devices
     /// One entry of DeviceProfiles.plist — the same file the daemon reads to
     /// decide which profile, if any, applies to an output device.
-    struct DeviceProfile: Identifiable {
+    struct DeviceProfile: Identifiable, Equatable {
         let name: String
+        /// The device's default profile ("" = none).
         let profile: String
+        /// EQ on or off in the default profile.
         let enabled: Bool
+        /// The profiles that have EQ on for this device.
+        let onIn: Set<String>
         var id: String { name }
         /// Same rule as the daemon: EQ shapes audio only with a real profile.
         var eqOn: Bool { enabled && !profile.isEmpty && profile != "flat" }
@@ -77,12 +83,32 @@ final class AppState: ObservableObject {
     /// Output devices macOS reports right now (not HonestEQ itself).
     @Published var connectedDevices: [String] = []
 
+    /// Switches of the Devices panel that differ from what is saved for the
+    /// selected profile: device name → EQ on. Heard at once, stored by Save,
+    /// dropped when a profile is loaded — the same as the sliders.
+    @Published private(set) var switchEdits: [String: Bool] = [:] {
+        didSet { updateDeviceBypassed() }
+    }
+
+    /// EQ on or off for `device` in the selected profile, as saved.
+    private func savedSwitch(_ device: String) -> Bool {
+        guard let entry = deviceProfiles.first(where: { $0.name == device }) else { return false }
+        // Values that are not a saved profile have no switches of their own.
+        return activeProfileIsSaved ? entry.onIn.contains(activeProfileName) : entry.eqOn
+    }
+
+    /// EQ on or off for `device` in the selected profile, as on the screen.
+    func isDeviceOn(_ device: String) -> Bool { switchEdits[device] ?? savedSwitch(device) }
+
+    /// There is something for Save to write: the EQ or a device switch.
+    var hasUnsavedChanges: Bool { isDraftChanged || !switchEdits.isEmpty }
+
     /// One row of the Devices panel, for the profile in the dropdown.
     struct PanelDevice: Identifiable {
         let name: String
         let connected: Bool
         let isCurrentOutput: Bool
-        /// EQ is on for this device.
+        /// EQ is on for this device in the selected profile.
         let on: Bool
         /// The device's default profile, if it has one.
         let defaultProfile: String?
@@ -98,21 +124,21 @@ final class AppState: ObservableObject {
                 name: name,
                 connected: connectedDevices.contains(name),
                 isCurrentOutput: name == currentOutputDevice,
-                on: entry?.eqOn == true,
+                on: isDeviceOn(name),
                 defaultProfile: (entry?.profile.isEmpty == false) ? entry?.profile : nil)
         }
     }
 
     // Default vs selected (docs/devices-panel-plan.md):
     //   default  — per device, saved in DeviceProfiles.plist; what the device
-    //              comes back to when it is plugged in. Set with the star.
+    //              comes back to when it is plugged in. Set with the star, or
+    //              by switching the device on in a profile and saving.
     //   selected — `activeProfileName`: the profile in the dropdown, loaded in
     //              the editor and heard now. Temporary; not saved per device.
+    // Each profile also has its own device switches, in the same file.
 
-    /// Devices with EQ on whose default is the selected profile.
-    var applicableDevices: [PanelDevice] {
-        panelDevices.filter { $0.on && $0.defaultProfile == activeProfileName }
-    }
+    /// Devices with EQ on in the selected profile.
+    var applicableDevices: [PanelDevice] { panelDevices.filter(\.on) }
 
     /// Only a profile that exists as a file can be a default.
     var activeProfileIsSaved: Bool { savedProfiles.contains(activeProfileName) }
@@ -134,11 +160,21 @@ final class AppState: ObservableObject {
     }
     /// The physical device the daemon currently routes to (daemon-state.plist).
     @Published var currentOutputDevice: String = ""
-    /// True when that device is listed in DeviceProfiles.plist with EQ off.
-    /// The daemon plays it flat, and DaemonBridge writes a flat profile, so
-    /// the profile shown in the UI is not what is heard. An unlisted device
-    /// is not treated as bypassed: the app behaves as it did before.
-    @Published var deviceBypassed: Bool = false
+    /// True when EQ is off for that device in the selected profile.
+    /// DaemonBridge then writes a flat profile, so the profile shown in the
+    /// UI is not what is heard.
+    @Published private(set) var deviceBypassed: Bool = false
+
+    /// Called whenever something it depends on changes: the selected profile,
+    /// a switch, the saved switches or the current output.
+    private func updateDeviceBypassed() {
+        let device = currentOutputDevice
+        // Before the first profile is saved, a new device has no switch that
+        // could be turned on: do not hold back the values on the screen.
+        let hasSwitch = activeProfileIsSaved || deviceProfiles.contains { $0.name == device }
+        let bypassed = !device.isEmpty && hasSwitch && !isDeviceOn(device)
+        if bypassed != deviceBypassed { deviceBypassed = bypassed }
+    }
 
     /// What the EQ is doing, as opposed to where the EQ switch is.
     ///   on      — switch on, and the current device has EQ on
@@ -253,15 +289,18 @@ final class AppState: ObservableObject {
             .compactMap { $0 }
             .first(where: exists)
 
-        // While the current device is bypassed the file holds flat bands, not
-        // the user's profile: show the saved profile instead.
-        if deviceBypassed || isMarker, let known, loadProfile(named: known) { return }
-
+        // While EQ is off for the current device the file holds flat bands,
+        // not the user's profile: show the saved profile instead. It is the
+        // one named in the file, unless the daemon wrote the file.
         let profile = Profile.parse(text: text, name: "Active")
+        let isFlat = profile.preampDb == 0 && profile.bands.allSatisfy { $0.gainDb == 0 }
+        let named = header.flatMap { !isMarker && exists($0) ? $0 : nil }
+        if isFlat || isMarker, let name = named ?? known, loadProfile(named: name) { return }
+
         self.preampDb = profile.preampDb
         self.bands = profile.bands.isEmpty ? Self.defaultBands() : profile.bands
-        if let header, !isMarker, exists(header) {
-            self.activeProfileName = header
+        if let named {
+            self.activeProfileName = named
         } else if let known {
             self.activeProfileName = known
         } else {
@@ -290,49 +329,53 @@ final class AppState: ObservableObject {
         // Only on change: the folder watcher now also fires for the app's
         // own active_profile.txt writes.
         if titles != profileTitles { profileTitles = titles }
-        if names != savedProfiles { savedProfiles = names }
+        if names != savedProfiles {
+            savedProfiles = names
+            updateDeviceBypassed()
+        }
     }
 
     /// Re-reads DeviceProfiles.plist and the daemon's current output device.
     /// Called at launch and whenever a file in the support folder changes.
-    /// With `followDevice`, a switch to a device with EQ on loads that
-    /// device's profile — the same thing the daemon does on its side.
+    /// With `followDevice`, a switch to another device loads that device's
+    /// default profile and its switches — the same thing the daemon does on
+    /// its side.
     func refreshDeviceState(followDevice: Bool = true) {
         let url = supportDir.appendingPathComponent("DeviceProfiles.plist")
-        let map = NSDictionary(contentsOf: url) as? [String: [String: Any]] ?? [:]
-        let profiles = map.map { name, entry in
-            DeviceProfile(name: name,
-                          profile: entry["profile"] as? String ?? "",
-                          enabled: entry["enabled"] as? Bool ?? false)
+        let map = NSDictionary(contentsOf: url) as? DeviceProfilesFile.Map ?? [:]
+        let profiles = map.map { name, entry -> DeviceProfile in
+            let profile = entry["profile"] as? String ?? ""
+            let switches = entry[DeviceProfilesFile.switchesKey] as? [String: Bool] ?? [:]
+            return DeviceProfile(
+                name: name,
+                profile: profile,
+                enabled: entry["enabled"] as? Bool ?? false,
+                onIn: Set(switches.keys).union([profile])
+                    .filter { DeviceProfilesFile.isOn(entry, in: $0) })
         }
         .sorted { $0.name < $1.name }
 
         let stateURL = supportDir.appendingPathComponent("daemon-state.plist")
         let device = (NSDictionary(contentsOf: stateURL)?["outputDeviceName"] as? String) ?? ""
-        let entry = profiles.first { $0.name == device }
-        let bypassed = entry.map { !$0.eqOn } ?? false
         let deviceChanged = device != currentOutputDevice
 
         // Assign only on change: this runs on every file event, and each
         // @Published assignment redraws the views that read it.
-        if profiles.map(\.id) != deviceProfiles.map(\.id)
-            || profiles.map(\.eqOn) != deviceProfiles.map(\.eqOn)
-            || profiles.map(\.profile) != deviceProfiles.map(\.profile) {
-            deviceProfiles = profiles
-        }
+        if profiles != deviceProfiles { deviceProfiles = profiles }
         if deviceChanged { currentOutputDevice = device }
-        // Load the device's profile before clearing the bypass flag, so the
-        // bridge's next write already carries the right bands.
-        if followDevice, deviceChanged, let entry, entry.eqOn {
+        if followDevice, deviceChanged,
+           let entry = profiles.first(where: { $0.name == device }),
+           !entry.profile.isEmpty, entry.profile != "flat" {
             loadProfile(named: entry.profile)
         }
-        if bypassed != deviceBypassed { deviceBypassed = bypassed }
+        // A switch that now matches the file is no longer an unsaved change.
+        let edits = switchEdits.filter { $0.value != savedSwitch($0.key) }
+        if edits != switchEdits { switchEdits = edits }
+        updateDeviceBypassed()
     }
 
     /// Applies one edit to DeviceProfiles.plist and re-reads it, which
-    /// updates the star, the icons and the panel, and — if the edit turned EQ
-    /// on or off for the current output — makes DaemonBridge send the profile
-    /// or a flat one to the daemon.
+    /// updates the star, the icons and the panel.
     /// Returns the map as it was before the edit (nil if the save failed),
     /// so a caller can put it back.
     @discardableResult
@@ -352,26 +395,24 @@ final class AppState: ObservableObject {
         return old
     }
 
-    /// A switch in the Devices panel: EQ on or off for `device`. Its default
-    /// profile stays; a device without one takes the selected profile.
+    /// A switch in the Devices panel: EQ on or off for `device` in the
+    /// selected profile. Heard at once if the device is playing; saved with
+    /// the profile.
     func setDevice(_ device: String, enabled: Bool) {
-        let hasDefault = panelDevices.first { $0.name == device }?.defaultProfile != nil
-        guard !enabled || hasDefault || activeProfileIsSaved else { return }
-        editDeviceProfiles {
-            DeviceProfilesFile.settingEnabled($0, device: device, enabled: enabled,
-                                              fallbackProfile: activeProfileName)
-        }
+        guard !enabled || activeProfileIsSaved else { return }
+        switchEdits[device] = enabled == savedSwitch(device) ? nil : enabled
     }
 
     /// The star: the selected profile becomes the default of the device that
-    /// is playing now. The daemon applies it the next time the device is
-    /// plugged in.
+    /// is playing now, with EQ on, and this is saved at once. The daemon
+    /// applies it the next time the device is plugged in.
     func makeSelectedProfileDefault() {
         guard canMakeDefault else { return }
-        editDeviceProfiles {
-            DeviceProfilesFile.settingDefault($0, device: currentOutputDevice,
-                                              profile: activeProfileName)
+        let device = currentOutputDevice
+        let saved = editDeviceProfiles {
+            DeviceProfilesFile.saving($0, profile: activeProfileName, switches: [device: true])
         }
+        if saved != nil { switchEdits[device] = nil }
     }
 
     // MARK: - Load a named profile into the active buffer
@@ -393,6 +434,8 @@ final class AppState: ObservableObject {
             return false
         }
         let profile = Profile.parse(text: text, name: name)
+        // The panel shows this profile's saved switches from here on.
+        if !switchEdits.isEmpty { switchEdits = [:] }
         // Mutate published fields — DaemonBridge picks these up through
         // its Combine subscription and syncs to the daemon.
         self.preampDb = profile.preampDb
@@ -411,6 +454,10 @@ final class AppState: ObservableObject {
     // via atomic .tmp+rename. The result is a clean, reproducible saved
     // profile that will parse back into identical bytes on next load.
     //
+    // Changed device switches go to DeviceProfiles.plist; the profile file
+    // itself holds no device data, so it can be shared. Each of the two files
+    // is written only if its part changed.
+    //
     // Returns true on success, false if there's nothing to save
     // (empty/placeholder profile name) or the file write failed.
     @discardableResult
@@ -422,7 +469,19 @@ final class AppState: ObservableObject {
             print("saveActiveProfile: no valid loaded profile to save into")
             return false
         }
+        if isDraftChanged, !saveCurve(to: name) { return false }
+        if !switchEdits.isEmpty {
+            // The re-read after the edit clears `switchEdits`.
+            let edits = switchEdits
+            return editDeviceProfiles {
+                DeviceProfilesFile.saving($0, profile: name, switches: edits)
+            } != nil
+        }
+        return true
+    }
 
+    /// The preamp and the bands on the screen → Profiles/<name>.txt.
+    private func saveCurve(to name: String) -> Bool {
         // Serialize the CURRENT UI state — not the file on disk. The file
         // on disk (active_profile.txt) has wet%/EQ-off bypass applied by
         // DaemonBridge before writing, which is a runtime effect; the
@@ -450,9 +509,10 @@ final class AppState: ObservableObject {
 
     // MARK: - Create a new profile from the editor's current values
     //
-    // Saves the current preamp and bands as Profiles/<safe name>.txt, selects it,
-    // and makes it the default of the current device if that device has EQ
-    // on. The profile that was loaded before is not changed.
+    // Saves the current preamp and bands as Profiles/<safe name>.txt, gives it
+    // the device switches on the screen, selects it, and makes it the default
+    // of the current device if that device has EQ on. The profile that was
+    // loaded before is not changed.
     //
     // Returns nil on success, or the message to show under the name field.
     func createProfile(named raw: String) -> String? {
@@ -475,16 +535,20 @@ final class AppState: ObservableObject {
     }
 
     /// What happens to every profile that was just added (New, Paste, Import):
-    /// it is selected, and it becomes the default of the current device if
-    /// that device has EQ on or has no default yet. A device with EQ off and
-    /// a default of its own is left alone.
+    /// it starts with the device switches on the screen, it is selected, and
+    /// it becomes the default of the current device if that device has EQ on,
+    /// is new to the app, or no saved profile was selected. Otherwise a device
+    /// with EQ off is left alone.
     private func adoptNewProfile(_ name: String) {
+        let on = Set(applicableDevices.map(\.name))
+        let current = currentOutputDevice
+        let useForCurrent = on.contains(current)
+            || !activeProfileIsSaved
+            || !deviceProfiles.contains { $0.name == current }
         refreshSavedProfileList()
+        editDeviceProfiles { DeviceProfilesFile.addingProfile($0, name, onDevices: on) }
         loadProfile(named: name)
-        if let current = deviceProfiles.first(where: { $0.name == currentOutputDevice }),
-           current.eqOn || current.profile.isEmpty {
-            makeSelectedProfileDefault()
-        }
+        if useForCurrent { makeSelectedProfileDefault() }
     }
 
     // MARK: - Add a profile that came from outside (Paste dialog, Import)

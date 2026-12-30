@@ -27,7 +27,7 @@ struct ProfileSection: View {
     // it cannot be pressed when disabled. Kept short.
     private var saveTooltip: String {
         if !state.activeProfileIsSaved { return "No profile to save to" }
-        return state.isDraftChanged ? "Save changes" : "No changes to save"
+        return state.hasUnsavedChanges ? "Save changes" : "No changes to save"
     }
     private var deleteTooltip: String {
         state.activeProfileIsSaved ? "Delete profile" : "No profile to delete"
@@ -108,7 +108,7 @@ struct ProfileSection: View {
         .frame(width: 280)
     }
 
-    /// Devices with EQ on whose default is the profile in the dropdown.
+    /// Devices with EQ on in the profile in the dropdown.
     private var applicableDevices: [AppState.PanelDevice] { state.applicableDevices }
 
     /// Applicable device names, one per line, shown as the tooltip on the icons.
@@ -122,7 +122,7 @@ struct ProfileSection: View {
             Circle()
                 .fill(.orange)
                 .frame(width: 8, height: 8)
-            Text("Not on \(state.currentOutputDevice)")
+            Text("EQ not applied")
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
@@ -217,7 +217,8 @@ struct ProfileSection: View {
                 .accessibilityLabel(starTooltip)
 
                 // Picking a profile here selects it: it loads and is heard,
-                // but the device's default does not change.
+                // with its own device switches, but the device's default does
+                // not change.
                 Menu {
                     ForEach(state.savedProfiles, id: \.self) { name in
                         Button(name == state.currentDeviceDefault
@@ -283,8 +284,9 @@ struct ProfileSection: View {
                 .help(saveTooltip)
                 .keyboardShortcut("s", modifiers: .command)
                 // Enabled = there are changes to save. So the button itself
-                // shows whether the preamp or a band differs from the file.
-                .disabled(!state.isDraftChanged || !state.activeProfileIsSaved)
+                // shows whether the preamp, a band or a device switch differs
+                // from what is saved.
+                .disabled(!state.hasUnsavedChanges || !state.activeProfileIsSaved)
 
                 // Enabled once the preamp or a band differs from the saved
                 // profile: the new profile is those changed values.
