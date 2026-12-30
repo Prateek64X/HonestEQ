@@ -23,6 +23,7 @@ enum ImportProfilePanel {
     }
 
     /// Keeps the panel's selectable files in step with the File type menu.
+    @MainActor
     private final class TypeMenu: NSObject {
         let panel: NSOpenPanel
         let choices: [Choice]

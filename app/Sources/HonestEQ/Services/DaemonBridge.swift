@@ -88,7 +88,7 @@ final class DaemonBridge: ObservableObject {
             .removeDuplicates()
             .sink { [weak self] snap in
                 guard let self = self else { return }
-                self.writeQueue.async {
+                self.writeQueue.async { [weak self] in
                     // Static call — the write path is intentionally
                     // nonisolated so it can run on our background queue
                     // without hopping back to the main actor.
