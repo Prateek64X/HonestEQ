@@ -6,7 +6,7 @@ HonestEQ is a system-wide parametric equalizer for macOS. It brings the sound qu
 
 Early alpha, version 0.5.1. **It works, and I use it daily.** Tested on a MacBook Air M5 with macOS 27.3 and wired Sony WH-CH720N headphones.
 
-<img width="1421" height="764" alt="The HonestEQ window" src="https://github.com/user-attachments/assets/5222cb76-6b56-460a-b764-84bcd55066fb" />
+<img width="1471" height="764" alt="Screenshot 2026-12-30 at 5 57 28 AM" src="https://github.com/user-attachments/assets/9c7898f3-dcda-41d5-9ba1-06dd4d4502d8" />
 
 ## Major features
 
