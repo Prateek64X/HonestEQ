@@ -6,8 +6,8 @@
 //
 // Reference: https://webaudio.github.io/Audio-EQ-Cookbook/audio-eq-cookbook.html
 //
-// Design choices and the reasoning behind them are documented in
-// docs/technical-plan.md sections 1 and 4.
+// Design choices and the reasoning behind them (more in
+// docs/how-it-works.md):
 //
 // - double precision throughout (state + coefficients) — round-off noise in
 //   direct-form biquads scales as 1/(1 - |pole|^2); at low frequencies and

@@ -1,5 +1,4 @@
 // BandEditorView.swift — the EQ band grid.
-// docs/ui-design.md §"EQ band editor"
 
 import SwiftUI
 

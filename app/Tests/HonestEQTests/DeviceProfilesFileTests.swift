@@ -1,7 +1,7 @@
 import XCTest
 @testable import HonestEQ
 
-/// The Devices panel switch rule (docs/devices-panel-plan.md).
+/// The Devices panel switch rule (docs/devices.md).
 final class DeviceProfilesFileTests: XCTestCase {
     private func entry(_ map: DeviceProfilesFile.Map, _ device: String) -> (String?, Bool?) {
         (map[device]?["profile"] as? String, map[device]?["enabled"] as? Bool)

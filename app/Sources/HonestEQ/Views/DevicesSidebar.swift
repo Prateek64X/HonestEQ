@@ -1,9 +1,8 @@
 // DevicesSidebar.swift — right-side collapsible panel.
-// docs/ui-design.md §"Sidebar (right side)"
 //
 // The real output devices, each with a switch: EQ on or off for that device in
 // the selected profile. Save stores the switches in DeviceProfiles.plist, the
-// file the daemon reads. Plan and rules: docs/devices-panel-plan.md
+// file the daemon reads. Rules: docs/devices.md
 //
 // This mirrors Peace EQ's per-device enable/disable model — plug in
 // different headphones, HonestEQ automatically applies (or bypasses) EQ

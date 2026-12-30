@@ -1,5 +1,4 @@
 // MainWindow.swift — top-level layout.
-// docs/ui-design.md §"Main window — expanded/collapsed"
 
 import SwiftUI
 

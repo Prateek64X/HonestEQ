@@ -1,5 +1,4 @@
 // HonestEQ — SwiftUI app entry point.
-// Design: docs/ui-design.md
 //
 // Native macOS: uses standard SwiftUI controls only (Slider, Toggle, Menu,
 // TextField). No custom-drawn knobs. Menu-bar hybrid handling comes in a

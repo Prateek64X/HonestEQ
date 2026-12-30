@@ -2,7 +2,7 @@ import XCTest
 @testable import HonestEQ
 
 /// Reading profile text in both formats, detection, and refusals
-/// (docs/paste-profile-plan.md). The daemon's reader is checked with the same
+/// (docs/profiles.md). The daemon's reader is checked with the same
 /// samples in dsp/tests/test_biquad.cpp — keep the two in step.
 final class ImportedProfileTests: XCTestCase {
     private func values(_ p: ImportedProfile) -> [[Double]] {

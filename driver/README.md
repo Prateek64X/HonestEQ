@@ -2,7 +2,7 @@
 
 User-space virtual audio device for macOS. Built as a CFPlugIn bundle (`HonestEQ.driver`), installed into `/Library/Audio/Plug-Ins/HAL/`, and loaded by `coreaudiod` at next restart.
 
-When loaded, it registers a virtual output device named "HonestEQ" that the user selects as their default system output. Any app's audio routed to it flows through the driver, which (in future iterations) applies the EQ chain and forwards processed audio to the user's real output device.
+When loaded, it registers a virtual output device named "HonestEQ" that the user selects as their default system output. The driver copies the audio of all apps to a ring buffer. The daemon reads it, applies the EQ, and plays it on the real output device.
 
 ## Build & install (personal use, ad-hoc signed — $0)
 
@@ -24,4 +24,4 @@ After install, open System Settings → Sound → Output. You should see "Honest
 
 Single C file (`HonestEQDriver.c`) implementing `AudioServerPlugInDriverInterface`. Bundle metadata in `Info.plist`. No Swift in the driver layer — C keeps the dispatch table simple and the build dependency-free.
 
-The driver communicates with the HonestEQ.app via an `IOSurface`-backed ring buffer (to be added in pass 3). The app reads the loopback stream, runs the BiquadChain DSP we already built and tested in `dsp/`, and writes processed audio to the real output device via AUHAL.
+The driver also has an input stream, which gives the daemon the audio from the ring buffer. The daemon sends the name of the real device through a custom property, and the driver shows it in its own name. See [How it works](../docs/how-it-works.md).

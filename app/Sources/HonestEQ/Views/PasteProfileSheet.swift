@@ -1,5 +1,5 @@
 // PasteProfileSheet.swift — the Paste Profile dialog.
-// Plan: docs/paste-profile-plan.md
+// Rules: docs/profiles.md
 
 import SwiftUI
 import AppKit

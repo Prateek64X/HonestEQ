@@ -14,7 +14,7 @@
 // The daemon has the same rules in C++ (dsp/include/honesteq/PeaceConfig.hpp).
 // The two readers must agree; the tests on both sides use the same samples.
 //
-// Plans: docs/paste-profile-plan.md
+// Rules: docs/profiles.md
 
 import Foundation
 import UniformTypeIdentifiers

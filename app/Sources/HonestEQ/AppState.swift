@@ -129,7 +129,7 @@ final class AppState: ObservableObject {
         }
     }
 
-    // Default vs selected (docs/devices-panel-plan.md):
+    // Default vs selected (docs/devices.md):
     //   default  — per device, saved in DeviceProfiles.plist; what the device
     //              comes back to when it is plugged in. Set with the star, or
     //              by switching the device on in a profile and saving.
@@ -422,8 +422,8 @@ final class AppState: ObservableObject {
     // these @Published changes and pushes them to active_profile.txt +
     // SIGHUP → daemon hot-swaps → audio changes within ~250 ms.
     //
-    // Follows the document-editor pattern described in docs/technical-plan.md
-    // §M5: named profiles are read-only source, active_profile.txt is the
+    // Follows the document-editor pattern (docs/how-it-works.md):
+    // named profiles are read-only source, active_profile.txt is the
     // live buffer. Loading = copying source to buffer. Later edits to the
     // buffer do NOT modify the named source until Save is clicked.
     @discardableResult

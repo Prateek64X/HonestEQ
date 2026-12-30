@@ -1,5 +1,4 @@
 // TopControlsView.swift — Pre-Amp / Dry-Wet / On-Off row at top of the window.
-// docs/ui-design.md §"Top controls row"
 
 import SwiftUI
 

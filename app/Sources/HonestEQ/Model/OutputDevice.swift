@@ -1,5 +1,5 @@
 // OutputDevice.swift — the output devices macOS reports right now, and the
-// rule for editing DeviceProfiles.plist. Plan: docs/devices-panel-plan.md
+// rule for editing DeviceProfiles.plist. Rules: docs/devices.md
 
 import CoreAudio
 import Foundation

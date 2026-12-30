@@ -3,8 +3,6 @@
 //   [ vertical slider ] with dB tick marks
 //   [ dB input       ]
 //   [ Q input        ]
-//
-// docs/ui-design.md §"EQ band editor"
 
 import SwiftUI
 

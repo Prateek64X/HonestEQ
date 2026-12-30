@@ -1,5 +1,5 @@
 // ImportProfilePanel.swift — the macOS file picker for Import Profile, with a
-// "File type" menu under the file list. Plan: docs/paste-profile-plan.md
+// "File type" menu under the file list. Rules: docs/profiles.md
 
 import AppKit
 import UniformTypeIdentifiers

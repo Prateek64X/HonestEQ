@@ -25,7 +25,7 @@ Tests mock the permission API; they do not request microphone access.
 Installs the helper at `~/Library/Application Support/HonestEQ/Audio/HonestEQAudio.app`
 and starts the normal LaunchAgent. It preserves existing profiles and routing.
 Select the physical output in macOS Sound Settings so the daemon adopts it, then
-select HonestEQ as the system output. The app's Devices sidebar is still a placeholder.
+select HonestEQ as the system output.
 
 On first use, click **Allow** for **HonestEQ Audio**. The helper waits for the decision
 before creating audio units. The microphone permission covers the virtual input
@@ -49,9 +49,8 @@ Rebuilding does not replace the installed executable; rerun the installer to upd
 When the selected headphones disappear, the daemon routes to the Mac's built-in
 speakers. If HonestEQ was the system output at that moment, the daemon also
 moves the macOS output selection to the speakers, because macOS never leaves a
-virtual device by itself. Speakers use their own per-device EQ setting (flat on
-this Mac). Reconnecting the previous headphones restores their route and
-profile during the same daemon session. Choosing a different physical output
+virtual device by itself. Speakers use their own per-device EQ setting.
+Reconnecting the previous headphones restores their route and profile during the same daemon session. Choosing a different physical output
 cancels that automatic return.
 
 When macOS selects a physical device by itself after a plug or unplug, and that
@@ -78,8 +77,7 @@ If audio cannot start or no destination is available, it shows plain `HonestEQ`
 rather than claiming to route to a disconnected device.
 
 A plug or unplug is the only case where the daemon changes macOS's default
-output choice. At startup it changes only HonestEQ's internal destination. The app's placeholder Devices sidebar is not
-changed by this daemon fix.
+output choice. At startup it changes only HonestEQ's internal destination.
 
 Read-only speaker discovery, without microphone consent or audio setup:
 
@@ -107,5 +105,5 @@ make CODESIGN_IDENTITY="Your signing certificate identity"
 ./scripts/install-launchd.sh
 ```
 
-See [the permission investigation](../docs/future-refactor-permissions-asked.md)
-for the original evidence, this fix, and remaining routing work.
+See [How it works](../docs/how-it-works.md#microphone-permission) for the reason
+that the daemon needs this permission.
