@@ -286,7 +286,8 @@ sudo ./scripts/install.sh
 
 ### "HonestEQ (X) label is wrong / not updating"
 
-The dynamic device name is written by daemon → read by driver every 1 s.
+The daemon sends the device name to the driver on each output or rate switch.
+Install the daemon and the driver from the same version.
 If the label is stale:
 
 ```bash

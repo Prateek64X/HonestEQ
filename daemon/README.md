@@ -69,10 +69,12 @@ destination. The daemon reads the key `autoSwitchOutput` in the defaults domain
 ./build/honesteq-daemon --auto-switch-status
 ```
 
-After the audio units start successfully, the daemon publishes the destination to
-`/Library/Application Support/HonestEQ/routing.plist`. The existing driver reads
-it once per second and updates its display name without reloading the driver.
-During a transition or if no destination is available, it shows plain `HonestEQ`
+When the output changes, the daemon sends the destination name to the driver before
+it selects HonestEQ. The driver updates its display name at once, without a reload. The daemon
+also writes the name to `/Library/Application Support/HonestEQ/routing.plist`; the
+driver reads that file once, when it loads. Install the driver together
+with the daemon: this driver does not take the name from an older daemon.
+If audio cannot start or no destination is available, it shows plain `HonestEQ`
 rather than claiming to route to a disconnected device.
 
 A plug or unplug is the only case where the daemon changes macOS's default

@@ -61,7 +61,10 @@ static char g_reconnect_device_name[256];
 // (system switch) from a manual pick. Main queue only.
 static uint64_t g_default_change_ns;
 static uint64_t g_list_change_ns;
-static UInt32   g_device_count;
+// The devices macOS listed last time, to see which one is new. Main queue only.
+#define kMaxDevices 64
+static AudioObjectID g_known_devices[kMaxDevices];
+static UInt32        g_known_device_count;
 
 // The DSP engine. Instantiated at startup; live-swapped on SIGHUP
 // (hot-reload of the active profile) and rebuilt on sample-rate changes.
@@ -265,6 +268,7 @@ static bool      daemon_state_load_output_device(char* out, size_t out_size);
 // State plist writer — schedules a debounced save of daemon-state.plist
 // so the user's most-recent routing target persists across restarts.
 static void      daemon_state_mark_dirty(void);
+static void      daemon_state_write_synchronous(void);
 // Profile hot-swap — used by device auto-switching when the routing target
 // changes and a different per-device profile applies.
 static void      reload_active_profile(void);
@@ -754,6 +758,7 @@ static bool start_pipeline_units(void) {
     fprintf(stderr, "[audio] %s failed (status=%d, pid=%d).\n", operation, (int)status, getpid());
     if (gInputUnit) AudioOutputUnitStop(gInputUnit);
     if (gOutputUnit) AudioOutputUnitStop(gOutputUnit);
+    write_routing_plist(""); // Nothing plays: show plain "HonestEQ".
     if (!honesteq_microphone_authorized()) {
         fprintf(stderr, "[permission] Access unavailable. Stopping without an automatic retry.\n");
         exit(0);
@@ -767,10 +772,10 @@ static void rebuild_pipeline(void) {
     // Never display a consent dialog from a device-change callback.
     if (!honesteq_microphone_authorized()) {
         fprintf(stderr, "[permission] Access revoked. Stopping without an automatic retry.\n");
+        write_routing_plist("");
         exit(0);
     }
     atomic_store(&gPipelineRebuilding, true);
-    write_routing_plist(""); // Do not advertise the old route while replacing it.
     if (gInputUnit) {
         AudioOutputUnitStop(gInputUnit);
         AudioUnitUninitialize(gInputUnit);
@@ -929,15 +934,31 @@ static void setup_power_notifications(void) {
 //   3. No audio flowing    → device present, ring's write_frame counter isn't
 //                            advancing. Handled by watchdog (D), not here.
 // ---------------------------------------------------------------------------
-static UInt32 audio_device_count(void) {
+static UInt32 read_device_list(AudioObjectID out[kMaxDevices]) {
     AudioObjectPropertyAddress addr = {
         kAudioHardwarePropertyDevices,
         kAudioObjectPropertyScopeGlobal,
         kAudioObjectPropertyElementMain,
     };
-    UInt32 size = 0;
-    AudioObjectGetPropertyDataSize(kAudioObjectSystemObject, &addr, 0, NULL, &size);
+    UInt32 size = kMaxDevices * sizeof(AudioObjectID);
+    if (AudioObjectGetPropertyData(kAudioObjectSystemObject, &addr, 0, NULL, &size, out) != noErr)
+        return 0;
     return size / sizeof(AudioObjectID);
+}
+
+static bool id_in_list(AudioObjectID id, const AudioObjectID* list, UInt32 count) {
+    for (UInt32 i = 0; i < count; ++i) if (list[i] == id) return true;
+    return false;
+}
+
+static bool device_has_output(AudioObjectID id) {
+    AudioObjectPropertyAddress addr = {
+        kAudioDevicePropertyStreams,
+        kAudioObjectPropertyScopeOutput,
+        kAudioObjectPropertyElementMain,
+    };
+    UInt32 size = 0;
+    return AudioObjectGetPropertyDataSize(id, &addr, 0, NULL, &size) == noErr && size > 0;
 }
 
 static bool device_still_present(AudioObjectID id) {
@@ -970,11 +991,14 @@ static bool device_still_present(AudioObjectID id) {
 static void adopt_output_device(AudioObjectID device, const char* name, const char* reason) {
     if (gOutputUnit) AudioOutputUnitStop(gOutputUnit);
     if (gInputUnit) AudioOutputUnitStop(gInputUnit);
-    write_routing_plist("");
+    // Already the new name, not blank: macOS keeps showing the first name it sees.
+    write_routing_plist(name);
     snprintf(g_resolved_device_name, sizeof(g_resolved_device_name), "%s", name);
     gOutput_ID = device;
     atomic_store(&gOutputDeviceMissing, false);
-    daemon_state_mark_dirty();
+    // Save now, not debounced: a SIGHUP re-reads this file, and a stale name
+    // in it would send the audio back to the previous device.
+    daemon_state_write_synchronous();
     sync_honesteq_rate_to_output();
     apply_profile_for_device(gOutputDeviceName);
     schedule_debounced_rebuild(reason);
@@ -989,6 +1013,43 @@ static AudioObjectID find_output_fallback(void) {
     if (fallback != kAudioObjectUnknown && !is_honesteq_device(fallback) &&
         device_still_present(fallback)) return fallback;
     return kAudioObjectUnknown;
+}
+
+// When HonestEQ is the selected output, macOS does not switch on a plug or
+// unplug. Make that first switch for it: select the real device. Then
+// reconcile_default_output() runs as after a switch by macOS, and selects
+// HonestEQ again if the device has its EQ on. This also refreshes the Sound
+// menu, which reads HonestEQ's name only when HonestEQ is selected.
+static void move_selection_off_honesteq(AudioObjectID device, const char* name) {
+    if (!is_honesteq_device(get_default_output_device()) || !auto_switch_output_enabled()) return;
+    fprintf(stderr, "[default] moving system output from HonestEQ to '%s'.\n", name);
+    g_default_change_ns = 0;   // the change that follows sets it
+    set_default_output_device(device);
+}
+
+// Compares the device list with the last one. Records the time of a plug or
+// unplug, and returns the new output device that has a profile with EQ on.
+// The built-in speakers are never new: they can only reappear, for example
+// when coreaudiod restarts.
+static AudioObjectID note_device_list_change(char* name, size_t name_size) {
+    AudioObjectID now[kMaxDevices];
+    UInt32 count = read_device_list(now);
+    if (count == 0) return kAudioObjectUnknown;   // could not read the list
+
+    AudioObjectID added = kAudioObjectUnknown;
+    bool changed = count != g_known_device_count;
+    for (UInt32 i = 0; i < count; ++i) {
+        if (id_in_list(now[i], g_known_devices, g_known_device_count)) continue;
+        changed = true;
+        if (added == kAudioObjectUnknown && device_has_output(now[i]) &&
+            !is_honesteq_device(now[i]) && now[i] != honesteq_find_builtin_speakers() &&
+            device_id_to_name(now[i], name, name_size) && device_eq_enabled(name))
+            added = now[i];
+    }
+    if (changed) g_list_change_ns = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+    memcpy(g_known_devices, now, count * sizeof(now[0]));
+    g_known_device_count = count;
+    return added;
 }
 
 static void reconcile_output_devices(void) {
@@ -1033,19 +1094,7 @@ static void reconcile_output_devices(void) {
                              "%s", gOutputDeviceName);
                 }
                 adopt_output_device(fallback, fallback_name, "routing target fallback");
-                // macOS only leaves a default device that disappears, and
-                // HonestEQ never does. Move the selection off it ourselves so
-                // the Sound menu shows the device that is really playing —
-                // unless the fallback has its own EQ on, which needs HonestEQ
-                // to stay selected. The resulting default-output callback is
-                // a no-op: the fallback is already the routing target.
-                if (is_honesteq_device(get_default_output_device()) &&
-                    !device_eq_enabled(fallback_name) &&
-                    auto_switch_output_enabled()) {
-                    fprintf(stderr, "[default] moving system output from HonestEQ to '%s'.\n",
-                            fallback_name);
-                    set_default_output_device(fallback);
-                }
+                move_selection_off_honesteq(fallback, fallback_name);
                 return;
             }
         }
@@ -1079,21 +1128,21 @@ static OSStatus device_list_changed(AudioObjectID id, UInt32 n,
                                     void* user) {
     (void)id; (void)n; (void)addrs; (void)user;
     dispatch_async(dispatch_get_main_queue(), ^{
-        // Only a device that appears or disappears counts as a plug/unplug.
-        UInt32 count = audio_device_count();
-        if (count != g_device_count) {
-            g_device_count = count;
-            g_list_change_ns = clock_gettime_nsec_np(CLOCK_MONOTONIC);
-        }
+        char added_name[256];
+        AudioObjectID added = note_device_list_change(added_name, sizeof(added_name));
         reconcile_output_devices();
-        // Covers the order "default changed first, device list second".
-        reselect_honesteq_after_system_switch();
+        if (added != kAudioObjectUnknown) move_selection_off_honesteq(added, added_name);
+        // Covers the order "default changed first, device list second". If the
+        // new default is not our target yet, reconcile_default_output() is
+        // still to run: it must see the physical device, not HonestEQ.
+        if (get_default_output_device() == gOutput_ID)
+            reselect_honesteq_after_system_switch();
     });
     return noErr;
 }
 
 static void setup_device_availability_listener(void) {
-    g_device_count = audio_device_count();
+    g_known_device_count = read_device_list(g_known_devices);
     AudioObjectPropertyAddress addr = {
         kAudioHardwarePropertyDevices,
         kAudioObjectPropertyScopeGlobal,
@@ -1154,7 +1203,13 @@ static void reconcile_default_output(void) {
 
     // Select HonestEQ first when this was a plug/unplug onto a device with
     // EQ on, so the bare device plays for as short a time as possible. The
-    // device still becomes the routing target below.
+    // device still becomes the routing target below. Stop the old output
+    // first, or audio sent to HonestEQ would briefly play on the old device.
+    // Send the name first too, so HonestEQ has the right name when selected.
+    if (strcmp(new_name, g_resolved_device_name) != 0) {
+        if (gOutputUnit) AudioOutputUnitStop(gOutputUnit);
+        write_routing_plist(new_name);
+    }
     g_default_change_ns = clock_gettime_nsec_np(CLOCK_MONOTONIC);
     reselect_honesteq_after_system_switch();
 
@@ -1208,8 +1263,9 @@ static void setup_default_output_listener(void) {
 // ---------------------------------------------------------------------------
 // Routing.plist writer (M6 step 8).
 //
-// Writes the current routing target device name to a shared file the driver
-// polls (see driver/HonestEQDriver.c). The driver uses this to update its
+// Tells the driver the current routing target device name through its custom
+// property 'rtgt', and writes it to a file that the driver reads once when
+// coreaudiod loads it. The driver uses the name to update its
 // own `kAudioObjectPropertyName` at runtime — so the Sound settings list
 // shows "HonestEQ (External Headphones)" or "HonestEQ (MacBook Speakers)"
 // depending on where audio is actually going.
@@ -1221,6 +1277,23 @@ static void setup_default_output_listener(void) {
 // Written atomically: .tmp → rename() → chmod 0666.
 // ---------------------------------------------------------------------------
 #define kRoutingPlistPath "/Library/Application Support/HonestEQ/routing.plist"
+// Same code as in driver/HonestEQDriver.c.
+#define kHonestEQPropertyRoutingTarget ((AudioObjectPropertySelector)'rtgt')
+
+static void send_routing_target_to_driver(CFStringRef name) {
+    AudioObjectPropertyAddress addr = {
+        kHonestEQPropertyRoutingTarget,
+        kAudioObjectPropertyScopeGlobal,
+        kAudioObjectPropertyElementMain,
+    };
+    // Look the device up each time: its ID changes when coreaudiod restarts.
+    AudioObjectID honesteq = find_device_by_uid(kHonestEQ_UID);
+    if (honesteq == kAudioObjectUnknown) return;
+    OSStatus s = AudioObjectSetPropertyData(honesteq, &addr, 0, NULL, sizeof(name), &name);
+    if (s != noErr)
+        fprintf(stderr, "[routing] driver did not take the name (status=%d). "
+                        "Install the driver of the same version.\n", (int)s);
+}
 
 static void write_routing_plist(const char* target_name) {
     if (!target_name) target_name = "";
@@ -1243,6 +1316,7 @@ static void write_routing_plist(const char* target_name) {
     CFStringRef name = CFStringCreateWithCString(NULL, target_name, kCFStringEncodingUTF8);
     if (name) {
         CFDictionarySetValue(dict, CFSTR("targetName"), name);
+        send_routing_target_to_driver(name);
         CFRelease(name);
     }
     CFDataRef data = CFPropertyListCreateData(
